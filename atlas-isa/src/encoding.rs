@@ -263,6 +263,26 @@ pub struct InsnSpec {
     pub operands: &'static [OperandSpec],
 }
 
+// Writes an instruction as the assembler reads it: the mnemonic, then its operands, in
+// `spec.operands` order, separated by commas. A load or store's offset and base register are
+// written together as `imm(rs1)`
+pub fn write_asm(f: &mut fmt::Formatter<'_>, spec: &InsnSpec, operands: &[&dyn fmt::Display]) -> fmt::Result {
+    f.write_str(spec.mnemonic)?;
+    let name = |i: usize| spec.operands.get(i).map(|operand| operand.name);
+    let mut i = 0;
+    while i < operands.len() {
+        f.write_str(if i == 0 { " " } else { ", " })?;
+        if spec.exu == Exu::Lsu && name(i) == Some("imm") && name(i + 1) == Some("rs1") {
+            write!(f, "{}({})", operands[i], operands[i + 1])?;
+            i += 2;
+        } else {
+            operands[i].fmt(f)?;
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
 impl InsnSpec {
     // Whether two specs could both match some word.
     pub const fn overlaps(&self, other: &InsnSpec) -> bool {
@@ -667,13 +687,7 @@ macro_rules! define_isa {
             fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 match self {
                     $(Self::$V { $($op),* } => {
-                        f.write_str($mn)?;
-                        let operands: &[&dyn ::core::fmt::Display] = &[$($op),*];
-                        for (i, operand) in operands.iter().enumerate() {
-                            f.write_str(if i == 0 { " " } else { ", " })?;
-                            operand.fmt(f)?;
-                        }
-                        Ok(())
+                        $crate::encoding::write_asm(f, self.spec(), &[$($op as &dyn ::core::fmt::Display),*])
                     })*
                 }
             }

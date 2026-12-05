@@ -146,7 +146,31 @@ fn display() {
                 rs2: x(2),
                 imm: BImm::from_raw(-8).unwrap(),
             },
-            "beq x1, x2, -8",
+            "beq x1, x2, -4",
+        ),
+        (
+            Instruction::Lw {
+                rd: x(1),
+                imm: Imm12::new(-4).unwrap(),
+                rs1: x(2),
+            },
+            "lw x1, -4(x2)",
+        ),
+        (
+            Instruction::Vstore {
+                vd: m(3),
+                imm: Imm12::new(8).unwrap(),
+                rs1: x(31),
+            },
+            "vstore m3, 8(x31)",
+        ),
+        (
+            Instruction::Csrrw {
+                rd: x(1),
+                imm: Imm12::new(3).unwrap(),
+                rs1: x(2),
+            },
+            "csrrw x1, 3, x2",
         ),
         (Instruction::DmaWait { ch: ch(3) }, "dma.wait ch3"),
         (Instruction::Ecall {}, "ecall"),
