@@ -5,7 +5,9 @@ use std::fmt;
 
 use crate::hardware::alu::{AluConfig, ScalarUnit};
 use crate::hardware::dma::{DmaConfig, DmaUnit};
-use crate::hardware::exu::{ExecutionUnit, FunctionalModel, Plan, PlanError, Resource};
+use crate::hardware::exu::{
+    ExecutionUnit, FunctionalModel, Loc, Memory, Plan, PlanError, Resource,
+};
 use crate::hardware::fetch::{FetchConfig, InstructionFetch};
 use crate::hardware::lsu::{LoadStoreUnit, LsuConfig};
 use crate::hardware::mxu::{MatrixUnit, MxuConfig};
@@ -97,10 +99,21 @@ pub struct Issued {
     pub target: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaTransfer {
+    pub load: bool,
+    pub mem: Memory,
+    pub addr: u64,
+    pub vmem: u64,
+    pub bytes: u64,
+    pub cycle: u64,
+}
+
 // a program's schedule
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {
     pub issued: Vec<Issued>,
+    pub dma: Vec<DmaTransfer>,
     // cycles from reset until everything is done
     pub cycles: u64,
     pub stop: Stop,
@@ -183,6 +196,7 @@ pub struct Core<F> {
     stop: Option<Stop>,
     // every issued instruction's stages, for the pipeline trace
     trace: Vec<Traced>,
+    transfers: Vec<DmaTransfer>,
 }
 
 impl<F: FunctionalModel> Core<F> {
@@ -203,6 +217,7 @@ impl<F: FunctionalModel> Core<F> {
             next_id: 0,
             stop: None,
             trace: Vec::new(),
+            transfers: Vec::new(),
         }
     }
 
@@ -228,7 +243,7 @@ impl<F: FunctionalModel> Core<F> {
         let cycles = issued.iter().map(|i| i.done + 1).max().unwrap_or(0);
         let cycles = self.cfg.max_cycles.map_or(cycles, |max| cycles.min(max));
         let stop = self.stop.take().expect("a run stops for a reason");
-        Run { issued, cycles, stop }
+        Run { issued, dma: std::mem::take(&mut self.transfers), cycles, stop }
     }
 
     // restarts timing from cycle 0
@@ -302,6 +317,7 @@ impl<F: FunctionalModel> Core<F> {
             let stages = trace::stages(&insn, &plan, fetched, ready, at);
             self.trace.push(Traced { id, pc, insn, stages });
         }
+        self.transfers.extend(transfer(&insn, &plan, at));
         self.sb.commit(&plan, at, id);
         self.sb.retire(at);
         let next = self.fetch.issued(pc, at, target);
@@ -368,4 +384,22 @@ fn transfers_control(insn: &Instruction) -> bool {
             | I::Jal { .. }
             | I::Jalr { .. }
     )
+}
+
+fn transfer(insn: &Instruction, plan: &Plan, at: u64) -> Option<DmaTransfer> {
+    let load = match insn {
+        Instruction::DmaLoad { .. } => true,
+        Instruction::DmaStore { .. } => false,
+        _ => return None,
+    };
+    let side = |bus: bool| {
+        plan.accesses.iter().find_map(|a| match a.loc {
+            Loc::Mem { mem, start, len } if a.bus_addr.is_some() == bus => {
+                Some((mem, a.bus_addr.unwrap_or(start), len))
+            }
+            _ => None,
+        })
+    };
+    let ((mem, addr, bytes), (_, vmem, _)) = (side(true)?, side(false)?);
+    Some(DmaTransfer { load, mem, addr, vmem, bytes, cycle: at })
 }

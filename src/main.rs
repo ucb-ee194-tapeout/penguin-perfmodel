@@ -292,6 +292,17 @@ fn json(program: &str, run: &Run, stats: &Stats, pc: u32, wall_seconds: f64) -> 
     let utilization: Vec<String> = (stats.units.iter())
         .map(|unit| format!("    {}: {:.4}", quoted(unit.name), unit.utilization))
         .collect();
+    let dma: Vec<String> = (run.dma.iter())
+        .map(|t| {
+            let op = if t.load { "load" } else { "store" };
+            let (mem, addr, vmem, bytes, cycle) = (t.mem, t.addr, t.vmem, t.bytes, t.cycle);
+            format!(
+                "    {{\"op\": \"{op}\", \"mem\": \"{mem}\", \"addr\": {addr}, \"vmem\": {vmem}, \
+                 \"bytes\": {bytes}, \"cycle\": {cycle}}}"
+            )
+        })
+        .collect();
+    let dma = if dma.is_empty() { "[]".to_owned() } else { format!("[\n{}\n  ]", dma.join(",\n")) };
     let fields = [
         ("program", quoted(program)),
         ("hardware", quoted(configs::NAME)),
@@ -305,6 +316,7 @@ fn json(program: &str, run: &Run, stats: &Stats, pc: u32, wall_seconds: f64) -> 
         ("pc", pc.to_string()),
         ("wall_seconds", format!("{wall_seconds:.3}")),
         ("utilization", format!("{{\n{}\n  }}", utilization.join(",\n"))),
+        ("dma", dma),
     ];
     let fields: Vec<String> = fields.iter().map(|(k, v)| format!("  {}: {v}", quoted(k))).collect();
     format!("{{\n{}\n}}\n", fields.join(",\n"))
