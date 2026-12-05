@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use npu_model_rs::isa::{
+use atlas_isa::{
     BImm, BuildError, DecodeError, Exu, Imm12, Instruction, Mnemonic, Mxu, OperandKind, RegFile,
     RegRef, SPECS, acc, ch, e, m, mp, w, x,
 };
@@ -77,7 +77,7 @@ fn quirky_encodings() {
     let srai = Instruction::Srai {
         rd: x(1),
         rs1: x(2),
-        imm: npu_model_rs::isa::UImm5::new(3).unwrap(),
+        imm: atlas_isa::UImm5::new(3).unwrap(),
     };
     assert_eq!(srai.encode(), 0x4031_5093);
     // ECALL and EBREAK differ only in the immediate.

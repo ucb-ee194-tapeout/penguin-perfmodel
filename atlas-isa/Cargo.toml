@@ -1,0 +1,10 @@
+# The Atlas ISA on its own: operand types, instruction encodings, the instruction table, and the
+# atlas-dasm disassembler. No dependencies, so tools can use the ISA without building the model
+[package]
+name = "atlas-isa"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "atlas-dasm"
+path = "src/bin/atlas-dasm.rs"

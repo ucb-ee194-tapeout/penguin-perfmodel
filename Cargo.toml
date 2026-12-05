@@ -3,7 +3,12 @@ name = "npu-model-rs"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+# atlas-isa is the ISA alone, without libtorch; this package is the model built on it
+members = ["atlas-isa"]
+
 [dependencies]
+atlas-isa = { path = "atlas-isa" }
 bytemuck = "1.25.2"
 # `download-libtorch` makes torch-sys fetch the matching libtorch (2.15.0) into target/ at build
 # time, so no manual install or LIBTORCH env var is needed. Setting LIBTORCH still overrides it.

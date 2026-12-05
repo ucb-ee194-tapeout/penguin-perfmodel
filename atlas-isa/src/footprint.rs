@@ -4,9 +4,9 @@
 
 use core::fmt;
 
-use crate::isa::encoding::{Access, Exu};
-use crate::isa::instructions::Instruction;
-use crate::isa::operands::OperandKind;
+use crate::encoding::{Access, Exu};
+use crate::instructions::Instruction;
+use crate::operands::OperandKind;
 
 // Matrix unit
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
