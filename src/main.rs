@@ -5,6 +5,8 @@
 //   cargo run -- [program.bin] --json out.json  also write the results as JSON
 //   cargo run -- [program.bin] --max-cycles N  stop before issuing at or past cycle N
 //   cargo run -- [program.bin] --pc N        start at word address N instead of 0
+//   cargo run -- [program.bin] --seed N      start the registers and MXU buffers at random,
+//                                            seeded by N, instead of zero (x0 stays zero)
 //   cargo run -- [program.bin] --dram FILE@ADDR  preload a file's bytes at a DRAM physical address
 //   cargo run -- [program.bin] --vmem FILE@OFFSET  preload a file's bytes at a VMEM byte offset
 //   cargo run -- [program.bin] --dump-dram FILE@ADDR:LEN  after the run, write LEN bytes of DRAM
@@ -22,18 +24,19 @@ use std::time::Instant;
 
 use npu_model_rs::configs::{self, HardwareConfig, Selected};
 use npu_model_rs::hardware::core::{Core, Interlocks, Run, Stop};
+use npu_model_rs::hardware::dram::splitmix64;
 use npu_model_rs::hardware::exu::Memory;
 use npu_model_rs::isa::arch_state::HaltCause;
 use npu_model_rs::isa::numerics;
 use npu_model_rs::isa::{Imm12, Instruction as I, Mnemonic, acc, e, m, mp, w};
 use npu_model_rs::stats::{Stats, UNITS};
-use tch::Kind;
+use tch::{Kind, Tensor};
 
 type State = <Selected as HardwareConfig>::State;
 
 const USAGE: &str = "usage: npu-model-rs [program.bin] [--interlocked] [-o|--output trace.log] \
-                     [--json out.json] [--max-cycles N] [--pc N] [--dram FILE@ADDR]... \
-                     [--vmem FILE@OFFSET]... [--dump-dram FILE@ADDR:LEN]... \
+                     [--json out.json] [--max-cycles N] [--pc N] [--seed N] \
+                     [--dram FILE@ADDR]... [--vmem FILE@OFFSET]... [--dump-dram FILE@ADDR:LEN]... \
                      [--dump-vmem FILE@OFFSET:LEN]...";
 
 fn main() -> ExitCode {
@@ -41,7 +44,7 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         ExitCode::FAILURE
     };
-    let (mut interlocks, mut max_cycles, mut pc) = (Interlocks::NONE, None, 0);
+    let (mut interlocks, mut max_cycles, mut pc, mut seed) = (Interlocks::NONE, None, 0, None);
     let (mut trace_path, mut json_path) = (None, None);
     let (mut dram, mut vmem, mut paths) = (Vec::new(), Vec::new(), Vec::new());
     let mut dumps = Vec::new();
@@ -56,6 +59,10 @@ fn main() -> ExitCode {
             "--pc" => match args.next().as_deref().and_then(number).map(u32::try_from) {
                 Some(Ok(n)) => pc = n,
                 _ => return usage(),
+            },
+            "--seed" => match args.next().as_deref().and_then(number) {
+                Some(n) => seed = Some(n),
+                None => return usage(),
             },
             "--dram" => match args.next().as_deref().and_then(preload) {
                 Some(at) => dram.push(at),
@@ -99,6 +106,9 @@ fn main() -> ExitCode {
         None => example(),
     };
     let mut state = Selected::state();
+    if let Some(seed) = seed {
+        seed_registers(&mut state, seed);
+    }
     state.write_pc(pc);
     if let Err(err) = preload_memory(&mut state, &program, &dram, &vmem) {
         eprintln!("{err}");
@@ -179,6 +189,31 @@ fn dump(memory: Memory, arg: &str) -> Option<(Memory, String, u64, u64)> {
     let (path, range) = arg.rsplit_once('@')?;
     let (at, len) = range.split_once(':')?;
     Some((memory, path.to_owned(), number(at)?, number(len)?))
+}
+
+fn seed_registers(state: &mut State, seed: u64) {
+    let mut draws = seed;
+    for rd in 1..32 {
+        state.write_xrf(rd, splitmix64(&mut draws) as u32);
+    }
+    for rd in 0..32 {
+        state.write_erf(rd, splitmix64(&mut draws) as u32);
+    }
+    let width = State::WIDTH as i64;
+    let mut random = |kind: Kind| {
+        let len = State::WIDTH * State::WIDTH * kind.elt_size_in_bytes();
+        let bytes: Vec<u8> = (0..len).map(|_| splitmix64(&mut draws) as u8).collect();
+        Tensor::from_slice(&bytes).view_dtype(kind).reshape([width, width])
+    };
+    for reg in 0..64 {
+        state.tensors_mut().write(reg, random(Kind::Uint8));
+    }
+    for mxu in 0..2 {
+        for slot in 0..2 {
+            state.write_weights(mxu, slot, random(Kind::Uint8));
+            state.write_acc(mxu, slot, random(Kind::BFloat16));
+        }
+    }
 }
 
 // the program at IMEM word 0 and each file's bytes at its DRAM physical address or VMEM byte
