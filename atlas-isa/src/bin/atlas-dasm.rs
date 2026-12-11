@@ -1,10 +1,3 @@
-// atlas-dasm: Atlas instructions as assembly text, one line in and one line out
-//
-// Each input line is `<pc> <word>` in hex, with or without 0x. Each output line is the word's
-// assembly text, or empty when the word is not an Atlas instruction. The output is flushed after
-// every line, so another program can hold it open and ask about one instruction at a time. The PC
-// is accepted for that protocol's sake: Atlas text prints branch offsets, not targets
-
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 

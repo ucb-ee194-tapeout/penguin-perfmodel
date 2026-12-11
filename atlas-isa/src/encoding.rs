@@ -107,7 +107,7 @@ pub mod format {
         pub const funct3: Slot = field!(12, 3);
         pub const rs1: Slot = field!(15, 5);
         pub const imm: Slot = field!(20, 12);
-        // Shift-immediate split of imm: imm[11:5] selects SRLI/SRAI, imm[4:0] is the shamt.
+        // Shift-immediate split of imm: imm[11:5] selects SRLI/SRAI, imm[4:0] is the shamt
         pub const imm_hi: Slot = field!(25, 7);
         pub const shamt: Slot = field!(20, 5);
     }
@@ -118,7 +118,7 @@ pub mod format {
         pub const funct3: Slot = field!(12, 3);
         pub const rs1: Slot = field!(15, 5);
         pub const rs2: Slot = field!(20, 5);
-        // imm[11:5] at 31:25, imm[4:0] at 11:7.
+        // imm[11:5] at 31:25, imm[4:0] at 11:7
         pub const imm: Slot = Slot {
             pieces: &[(0, 5, 7), (5, 7, 25)],
         };
@@ -130,7 +130,7 @@ pub mod format {
         pub const funct3: Slot = field!(12, 3);
         pub const rs1: Slot = field!(15, 5);
         pub const rs2: Slot = field!(20, 5);
-        // imm[12|10:5] at 31:25, imm[4:1|11] at 11:7; imm[0] is not encoded.
+        // imm[12|10:5] at 31:25, imm[4:1|11] at 11:7; imm[0] is not encoded
         pub const imm: Slot = Slot {
             pieces: &[(1, 4, 8), (5, 6, 25), (11, 1, 7), (12, 1, 31)],
         };
@@ -147,7 +147,7 @@ pub mod format {
         use super::Slot;
         pub const opcode: Slot = field!(0, 7);
         pub const rd: Slot = field!(7, 5);
-        // imm[20|10:1|11|19:12] at 31:12; imm[0] is not encoded.
+        // imm[20|10:1|11|19:12] at 31:12; imm[0] is not encoded
         pub const imm: Slot = Slot {
             pieces: &[(1, 10, 21), (11, 1, 20), (12, 8, 12), (20, 1, 31)],
         };
@@ -166,7 +166,7 @@ pub mod format {
         use super::Slot;
         pub const opcode: Slot = field!(0, 7);
         pub const vd: Slot = field!(7, 6);
-        // also carries es1 for instructions that take an exponent register.
+        // also carries es1 for instructions that take an exponent register
         pub const vs1: Slot = field!(13, 6);
         pub const vs2: Slot = field!(19, 6);
         pub const funct7: Slot = field!(25, 7);
@@ -177,7 +177,7 @@ pub mod format {
         pub const opcode: Slot = field!(0, 7);
         pub const vd: Slot = field!(7, 6);
         // 3 bits (15:13) per the spec;
-        // every vli.* funct3 is below 4.
+        // every vli.* funct3 is below 4
         pub const funct3: Slot = field!(13, 3);
         pub const imm: Slot = field!(16, 16);
     }
@@ -187,7 +187,7 @@ pub mod format {
         pub const opcode: Slot = field!(0, 7);
         pub const rd: Slot = field!(7, 5);
         pub const funct3: Slot = field!(12, 3);
-        // A register for csrrw/s/c, 5-bit uimm for csrrwi/si/ci.
+        // a register for csrrw/s/c, 5-bit uimm for csrrwi/si/ci
         pub const rs1: Slot = field!(15, 5);
         // CSR number
         pub const imm: Slot = field!(20, 12);
@@ -223,7 +223,7 @@ pub enum Exu {
     Lsu,
 }
 
-// how an instruction uses a register operand.
+// how an instruction uses a register operand
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Access {
     Read,
@@ -241,7 +241,7 @@ impl Access {
     }
 }
 
-// One operand of an instruction, in assembly order.
+// one operand of an instruction in assembly order
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OperandSpec {
     pub name: &'static str,
@@ -250,7 +250,7 @@ pub struct OperandSpec {
     pub access: Option<Access>,
 }
 
-// Static description of one instruction.
+// static description of one instruction
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InsnSpec {
     pub mnemonic: &'static str,
@@ -306,7 +306,7 @@ pub const fn first_overlap(specs: &[InsnSpec]) -> Option<(usize, usize)> {
     None
 }
 
-// "a and b have overlapping encodings", built at compile time (const panics can't format).
+// "a and b have overlapping encodings", built at compile time (const panics can't format)
 #[doc(hidden)]
 pub const fn overlap_message(a: &str, b: &str) -> ([u8; 128], usize) {
     let parts = [
@@ -331,7 +331,7 @@ pub const fn overlap_message(a: &str, b: &str) -> ([u8; 128], usize) {
     (buf, len)
 }
 
-// most operands any instruction takes (dma.load/dma.store).
+// most operands any instruction takes (dma.load/dma.store)
 pub const MAX_OPERANDS: usize = 4;
 
 // an instruction's operand field bits, in assembly order
@@ -360,12 +360,12 @@ impl core::ops::Deref for OperandBits {
     }
 }
 
-// a word that is not a valid instruction.
+// a word that is not a valid instruction
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
-    // no instruction's match/mask accepts the word.
+    // no instruction's match/mask accepts the word
     Illegal(u32),
-    // the word matches mnemonic, but an operand value is forbidden (e.g. register pair m63).
+    // the word matches mnemonic, but an operand value is forbidden (e.g. register pair m63)
     BadOperand { word: u32, mnemonic: &'static str },
 }
 
@@ -459,19 +459,7 @@ macro_rules! __isa_functional {
     };
 }
 
-// Defines the ISA from a table. Each row is
-//
-//
-// Variant = "mnemonic" [!functional], Exu, Format { fixed_slot: value, .. } (operand: Type [R|W|RW] [=> slot], ..);
-//
-//
-// operands are listed in assembly order. an operand goes in the slot
-// of the same name unless => slot says otherwise. register operands carry an access role.
-// !functional marks instructions with no functional effect (delay, dma wait, dma config)
-//
-// macro generates Instruction, Mnemonic, and SPECS, plus compile-time checks that each
-// fixed value fits its slot, operands fit their slots, no two fields share bits, every register
-// operand has a role, and no two instructions' encodings overlap.
+
 macro_rules! define_isa {
     ($(
         $V:ident = $mn:literal $(! $nf:ident)?, $exu:ident, $fmt:ident { $($fs:ident : $fv:expr),* $(,)? }
@@ -501,7 +489,7 @@ macro_rules! define_isa {
             use super::*;
             $(
                 pub mod $V {
-                    // rows without operands use neither OperandSpec nor Operand.
+                    // rows without operands use neither OperandSpec nor Operand
                     #![allow(unused_imports)]
                     use super::*;
                     use $crate::encoding::{format, Exu, Format, InsnSpec, OperandSpec};

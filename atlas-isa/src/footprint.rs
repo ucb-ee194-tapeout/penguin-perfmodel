@@ -1,4 +1,4 @@
-// Register footprint: which architectural registers an instruction reads and writes.
+// Register footprint: which architectural registers an instruction reads and writes
 //
 // Derived from the instruction encoding table's operand types and access roles
 
