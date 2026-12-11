@@ -11,6 +11,7 @@ use std::fmt;
 
 use crate::hardware::exu::{Loc, Plan, Resource, Window};
 use crate::hardware::vmem::VmemConfig;
+use crate::isa::{Exu, RegFile};
 
 // an issued instruction, numbered in program order
 pub type InsnId = u64;
@@ -90,6 +91,7 @@ struct DataBooking {
     loc: Loc,
     write: bool,
     win: Window,
+    issue_busy_through: Option<u32>,
 }
 
 impl Scoreboard {
@@ -111,18 +113,35 @@ impl Scoreboard {
     pub fn conflicts(&self, plan: &Plan, t: u64) -> Vec<Hazard> {
         let mut hazards = Vec::new();
         for a in &plan.accesses {
+            let mreg_read = !a.write && matches!(a.loc, Loc::Reg(r) if r.file == RegFile::Mrf);
+            let mreg_write = a.write && a.via.iter().any(|port| matches!(port,
+                Resource::MrfWritePort(Exu::MatrixSystolic | Exu::MatrixInner | Exu::Xlu | Exu::Vector, _)));
             for b in self.earlier(a.loc) {
                 let Some(dep) = dep(b.write, a.write) else { continue };
                 let Some(c) = clash(b.t, (b.loc, &b.win), (a.loc, &a.win)) else { continue };
-                if t < c.clear_from {
+                let check_issue = a.check_issue_busy || mreg_read || (mreg_write && dep == Dep::War);
+                let issue_busy = b.issue_busy_through.filter(|_| check_issue);
+                let (row, at, until, clear_from) = match issue_busy {
+                    Some(end) if b.t + u64::from(end) >= c.clear_from => {
+                        let until = b.t + u64::from(end);
+                        (0, t, until, until + 1)
+                    }
+                    _ => (
+                        c.row,
+                        t + u64::from(a.win.first(c.row)),
+                        b.t + u64::from(b.win.last(c.earlier_row)),
+                        c.clear_from,
+                    ),
+                };
+                if t < clear_from {
                     hazards.push(Hazard::Data {
                         loc: a.loc,
-                        row: c.row,
+                        row,
                         dep,
                         earlier: Some(b.id),
-                        at: t + u64::from(a.win.first(c.row)),
-                        until: b.t + u64::from(b.win.last(c.earlier_row)),
-                        clear_from: c.clear_from,
+                        at,
+                        until,
+                        clear_from,
                     });
                 }
             }
@@ -223,7 +242,10 @@ impl Scoreboard {
     // should be called first
     pub fn commit(&mut self, plan: &Plan, t: u64, id: InsnId) {
         for a in &plan.accesses {
-            let booking = DataBooking { id, t, loc: a.loc, write: a.write, win: a.win };
+            let booking = DataBooking {
+                id, t, loc: a.loc, write: a.write, win: a.win,
+                issue_busy_through: a.issue_busy_through,
+            };
             match a.loc {
                 Loc::Reg(_) => self.regs.entry(a.loc).or_default().push(booking),
                 Loc::Mem { .. } => self.mem.push(booking),
@@ -236,7 +258,9 @@ impl Scoreboard {
 
     // remove all plans that end before "now"
     pub fn retire(&mut self, now: u64) {
-        let live = |b: &DataBooking| b.t + u64::from(b.win.end()) >= now;
+        let live = |b: &DataBooking| {
+            b.t + u64::from(b.win.end().max(b.issue_busy_through.unwrap_or(0))) >= now
+        };
         self.regs.retain(|_, bookings| {
             bookings.retain(live);
             !bookings.is_empty()
