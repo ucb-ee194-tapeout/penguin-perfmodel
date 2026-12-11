@@ -52,10 +52,10 @@ impl MatrixUnit {
     }
 
     fn push_weight(&self, vd: WBuf, vs1: MReg, port: Resource) -> Plan {
-        let out = self.cfg.read_at + self.cfg.sram_latency;
+        let (t, out) = (self.cfg.read_at, self.cfg.read_at + self.cfg.sram_latency);
         // each MRF row becomes one column of the weight tile
         vec![
-            self.read_mreg(mreg(vs1), port),
+            Access::read(mreg(vs1), self.stream(t)).via(port),
             Access::write(self.wbuf(vd), self.stream(out)).via(Resource::WeightWrite(self.which)),
         ]
         .into()
@@ -73,46 +73,29 @@ impl MatrixUnit {
             stride: c.weight_skew,
             hold: (c.rows - 1) * (c.stride + c.weight_skew)
         };
-        let mut result = Access::write(self.acc(vd), self.stream(out)).via(self.acc_write_port(vd));
-        if self.which == Mxu::Mxu0 {
-            result = result.busy_through(out);
-        }
-        if !accumulate {
-            result = result.check_issue_busy();
-        }
         let mut plan = vec![
-            self.read_mreg(mreg(vs1), self.read_port(0)),
+            Access::read(mreg(vs1), self.stream(t)).via(self.read_port(0)),
             Access::read(self.wbuf(vs2), weights),
-            result,
+            Access::write(self.acc(vd), self.stream(out)).via(self.acc_write_port(vd)),
         ];
         if accumulate {
             // partial sums enter the array alongside their activation rows
-            let mut psum = Access::read(self.acc(vd), self.stream(t)).via(self.acc_read_port(vd));
-            if self.which == Mxu::Mxu1 {
-                psum = psum.check_issue_busy();
-            }
-            plan.push(psum);
+            plan.push(Access::read(self.acc(vd), self.stream(t)).via(self.acc_read_port(vd)));
         }
         plan.into()
     }
 
     fn push_acc(&self, vd: Acc, src: &[RegRef], ports: &[Resource]) -> Plan {
         let c = &self.cfg;
-        let out = c.read_at + c.sram_latency;
+        let (t, out) = (c.read_at, c.read_at + c.sram_latency);
         let mut plan: Vec<Access> = (src.iter().zip(ports))
-            .map(|(&reg, &port)| self.read_mreg(reg, port))
+            .map(|(&reg, &port)| Access::read(reg, self.stream(t)).via(port))
             .collect();
-        let rows = self.stream(out);
-        let mut result = Access::write(self.acc(vd), rows)
-            .via(Resource::AccLoadPath(self.which))
-            .via(self.acc_write_port(vd));
-        if self.which == Mxu::Mxu1 {
-            result = result.busy_through(rows.end());
-            if src.len() == 1 {
-                result = result.check_issue_busy();
-            }
-        }
-        plan.push(result);
+        plan.push(
+            Access::write(self.acc(vd), self.stream(out))
+                .via(Resource::AccLoadPath(self.which))
+                .via(self.acc_write_port(vd)),
+        );
         plan.into()
     }
 
@@ -125,21 +108,17 @@ impl MatrixUnit {
         // the scale is latched at issue
         plan.extend(scale.map(|e| Access::read(ereg(e), Window::once(0))));
         // write port i carries register i of the destination
-        let rows = self.stream(out);
-        plan.extend((0..).zip(dst).map(|(i, &reg)| {
-            Access::write(reg, rows).via(self.write_port(i)).busy_through(rows.end())
-        }));
+        plan.extend(
+            (0..)
+                .zip(dst)
+                .map(|(i, &reg)| Access::write(reg, self.stream(out)).via(self.write_port(i))),
+        );
         plan.into()
     }
 
     // a single-register push streams on read port 1 if it's free, else port 0 
     fn single_push(&self, plan: impl Fn(Resource) -> Plan) -> Vec<Plan> {
         vec![plan(self.read_port(1)), plan(self.read_port(0))]
-    }
-
-    fn read_mreg(&self, reg: RegRef, port: Resource) -> Access {
-        let rows = self.stream(self.cfg.read_at);
-        Access::read(reg, rows).via(port).busy_through(rows.end() + self.cfg.sram_latency)
     }
 
     fn read_port(&self, i: u8) -> Resource {

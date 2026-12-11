@@ -162,28 +162,15 @@ pub struct Access {
     pub bus_addr: Option<u64>,
     // hardware the stream holds, e.g. a unit's MRF port or a lane box
     pub via: Vec<Resource>,
-    pub issue_busy_through: Option<u32>,
-    pub check_issue_busy: bool,
 }
 
 impl Access {
     pub fn read(loc: impl Into<Loc>, win: Window) -> Self {
-        Self { loc: loc.into(), write: false, win, bus_addr: None, via: Vec::new(),
-            issue_busy_through: None, check_issue_busy: false }
+        Self { loc: loc.into(), write: false, win, bus_addr: None, via: Vec::new() }
     }
 
     pub fn write(loc: impl Into<Loc>, win: Window) -> Self {
-        Self { write: true, ..Self::read(loc, win) }
-    }
-
-    pub fn busy_through(mut self, cycle: u32) -> Self {
-        self.issue_busy_through = Some(cycle);
-        self
-    }
-
-    pub fn check_issue_busy(mut self) -> Self {
-        self.check_issue_busy = true;
-        self
+        Self { loc: loc.into(), write: true, win, bus_addr: None, via: Vec::new() }
     }
 
     pub fn via_bus(mut self, addr: u64) -> Self {
