@@ -287,8 +287,9 @@ impl Timeline {
     }
 }
 
-// Every (resource, first cycle, cycles) "plan" takes when issued at "t". An access takes each
-// resource it goes through, and the MRF or VMEM bank it lands in, once per row
+// every (resource, first cycle, cycles) "plan" takes when issued at "t". an access takes each
+// resource it goes through, and the MRF or VMEM bank it lands in (unless it comes over the bus:
+// see Resource::Bus), once per row
 fn hw_bookings(
     plan: &Plan,
     t: u64,
@@ -297,7 +298,8 @@ fn hw_bookings(
 ) -> impl Iterator<Item = (Resource, u64, u64)> {
     let streams = plan.accesses.iter().flat_map(move |a| {
         let mrf_bank = Resource::mrf_bank_port(a.loc, a.write, mrf_banks);
-        let vmem_bank = Resource::vmem_bank(a.loc, &vmem);
+        let bus = a.via.contains(&Resource::Bus);
+        let vmem_bank = Resource::vmem_bank(a.loc, &vmem).filter(|_| !bus);
         a.via.iter().copied().chain(mrf_bank).chain(vmem_bank).flat_map(move |res| {
             // rows back to back make one span
             let (spans, len) = if a.win.stride == 1 { (1, a.win.rows) } else { (a.win.rows, 1) };

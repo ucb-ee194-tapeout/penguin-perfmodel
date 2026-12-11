@@ -579,6 +579,7 @@ version = "0.1.0"
 dependencies = [
  "atlas-isa",
  "bytemuck",
+ "rtl-math",
  "tch",
  "torch-sys",
 ]
@@ -768,6 +769,10 @@ dependencies = [
  "untrusted",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "rtl-math"
+version = "0.1.0"
 
 [[package]]
 name = "rustls"

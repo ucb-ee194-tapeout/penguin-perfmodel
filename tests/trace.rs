@@ -20,6 +20,10 @@ impl FunctionalModel for NoRegs {
         0
     }
 
+    fn fetch(&mut self) -> Option<I> {
+        None
+    }
+
     // only planned, never executed
     fn execute(&mut self, _: &I, _: u32) -> Result<Option<u32>, Fault> {
         Ok(None)

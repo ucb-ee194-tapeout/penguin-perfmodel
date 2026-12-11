@@ -72,6 +72,8 @@ pub enum Resource {
     VmemBank(u8),
     // a DMA channel: one transfer at a time
     DmaChannel(u8),
+    // SoC bus: not modeled 1:1 with RTL
+    Bus,
     // the scalar register file's one write port, shared by issue-stage results and scalar load
     // writeback (a load's writeback takes it even when the load targets x0 or a scale register)
     XrfWritePort,
@@ -218,7 +220,11 @@ impl From<Vec<Access>> for Plan {
 pub trait FunctionalModel {
     fn xreg(&self, r: XReg) -> u32;
     fn dma_base(&self) -> u32;
+    fn bus(&self, address: u64, _len: u64) -> (Memory, u64) {
+        (Memory::Dram, address)
+    }
     fn pc(&self) -> u32;
+    fn fetch(&mut self) -> Option<Instruction>;
     fn execute(&mut self, insn: &Instruction, pc: u32) -> Result<Option<u32>, Fault>;
     fn set_pc(&mut self, pc: u32);
 }

@@ -1,7 +1,8 @@
 use tch::{Device, Kind, Tensor};
 
-use crate::hardware::exu::FunctionalModel;
+use crate::hardware::exu::{FunctionalModel, Memory};
 use crate::isa::arch_state::{ArchState, Fault, HaltCause};
+use crate::isa::numerics::{self, Unary};
 use crate::isa::{Acc, Imm12, Instruction, MReg, MRegPair, Mxu, WBuf, XReg};
 
 // bytes in a VMEM line
@@ -133,36 +134,40 @@ impl<const W: usize, const I: usize, const V: usize, const D: usize> ArchState<W
             In::Fence {} | In::Delay { .. } | In::DmaWait { .. } => {}
 
             // ---- VPU: BF16 tiles are register pairs, m[vd] the left half of the columns ----
-            In::VaddBf16 { vd, vs1, vs2 } => self.binary(vd, vs1, vs2, |a, b| a + b),
-            In::VsubBf16 { vd, vs1, vs2 } => self.binary(vd, vs1, vs2, |a, b| a - b),
-            In::VmulBf16 { vd, vs1, vs2 } => self.binary(vd, vs1, vs2, |a, b| a * b),
-            In::VminimumBf16 { vd, vs1, vs2 } => self.binary(vd, vs1, vs2, Tensor::minimum),
-            In::VmaximumBf16 { vd, vs1, vs2 } => self.binary(vd, vs1, vs2, Tensor::maximum),
+            In::VaddBf16 { vd, vs1, vs2 } => self.binary(vd, vs1, vs2, numerics::add),
+            In::VsubBf16 { vd, vs1, vs2 } => self.binary(vd, vs1, vs2, numerics::sub),
+            In::VmulBf16 { vd, vs1, vs2 } => self.binary(vd, vs1, vs2, numerics::mul),
+            In::VminimumBf16 { vd, vs1, vs2 } => self.binary(vd, vs1, vs2, numerics::minimum),
+            In::VmaximumBf16 { vd, vs1, vs2 } => self.binary(vd, vs1, vs2, numerics::maximum),
             In::Vmov { vd, vs1 } => self.unary(vd, vs1, Tensor::copy),
-            In::VrecipBf16 { vd, vs1 } => self.unary(vd, vs1, Tensor::reciprocal),
-            In::VexpBf16 { vd, vs1 } => self.unary(vd, vs1, Tensor::exp),
-            In::Vexp2Bf16 { vd, vs1 } => self.unary(vd, vs1, Tensor::exp2),
-            In::VreluBf16 { vd, vs1 } => self.unary(vd, vs1, Tensor::relu),
-            In::VsinBf16 { vd, vs1 } => self.unary(vd, vs1, Tensor::sin),
-            In::VcosBf16 { vd, vs1 } => self.unary(vd, vs1, Tensor::cos),
-            In::VtanhBf16 { vd, vs1 } => self.unary(vd, vs1, Tensor::tanh),
-            In::Vlog2Bf16 { vd, vs1 } => self.unary(vd, vs1, Tensor::log2),
-            In::VsqrtBf16 { vd, vs1 } => self.unary(vd, vs1, Tensor::sqrt),
-            In::VsquareBf16 { vd, vs1 } => self.unary(vd, vs1, |x| x * x),
-            In::VcubeBf16 { vd, vs1 } => self.unary(vd, vs1, |x| x * x * x),
+            In::VrecipBf16 { vd, vs1 } => self.lane_box(vd, vs1, Unary::Rcp),
+            In::VexpBf16 { vd, vs1 } => self.lane_box(vd, vs1, Unary::Exp),
+            In::Vexp2Bf16 { vd, vs1 } => self.lane_box(vd, vs1, Unary::Exp2),
+            In::VreluBf16 { vd, vs1 } => self.lane_box(vd, vs1, Unary::Relu),
+            In::VsinBf16 { vd, vs1 } => self.lane_box(vd, vs1, Unary::Sin),
+            In::VcosBf16 { vd, vs1 } => self.lane_box(vd, vs1, Unary::Cos),
+            In::VtanhBf16 { vd, vs1 } => self.lane_box(vd, vs1, Unary::Tanh),
+            In::Vlog2Bf16 { vd, vs1 } => self.lane_box(vd, vs1, Unary::Log2),
+            In::VsqrtBf16 { vd, vs1 } => self.lane_box(vd, vs1, Unary::Sqrt),
+            In::VsquareBf16 { vd, vs1 } => self.lane_box(vd, vs1, Unary::Square),
+            In::VcubeBf16 { vd, vs1 } => self.lane_box(vd, vs1, Unary::Cube),
             // row reductions: each row of the tile reduces to one value, written across the row
             In::VredsumRowBf16 { vd, vs1 } => {
-                self.unary(vd, vs1, |x| x.sum_dim_intlist(-1, true, None::<Kind>).expand_as(x))
+                self.unary(vd, vs1, |x| numerics::row_sum(x).expand_as(x))
             }
-            In::VredminRowBf16 { vd, vs1 } => self.unary(vd, vs1, |x| x.amin(-1, true).expand_as(x)),
-            In::VredmaxRowBf16 { vd, vs1 } => self.unary(vd, vs1, |x| x.amax(-1, true).expand_as(x)),
+            In::VredminRowBf16 { vd, vs1 } => {
+                self.unary(vd, vs1, |x| numerics::amin(x, -1).expand_as(x))
+            }
+            In::VredmaxRowBf16 { vd, vs1 } => {
+                self.unary(vd, vs1, |x| numerics::amax(x, -1).expand_as(x))
+            }
             // column reductions: each lane reduces all rows of both registers, and every row of
             // both registers gets the results
             In::VredsumBf16 { vd, vs1 } => {
-                self.column(vd, vs1, |x| x.sum_dim_intlist(0, true, None::<Kind>).expand_as(x))
+                self.column(vd, vs1, |x| numerics::column_sum(x).expand_as(x))
             }
-            In::VredminBf16 { vd, vs1 } => self.column(vd, vs1, |x| x.amin(0, true).expand_as(x)),
-            In::VredmaxBf16 { vd, vs1 } => self.column(vd, vs1, |x| x.amax(0, true).expand_as(x)),
+            In::VredminBf16 { vd, vs1 } => self.column(vd, vs1, |x| numerics::amin(x, 0).expand_as(x)),
+            In::VredmaxBf16 { vd, vs1 } => self.column(vd, vs1, |x| numerics::amax(x, 0).expand_as(x)),
             // FP8 row k holds BF16 rows 2k and 2k + 1 of the pair in register order, divided by
             // the scale
             In::VpackBf16Fp8 { vd, vs2, es1 } => {
@@ -218,15 +223,15 @@ impl<const W: usize, const I: usize, const V: usize, const D: usize> ArchState<W
             In::VmatmulAccMxu0 { vd, vs1, vs2 } => self.matmul(Mxu::Mxu0, vd, vs1, vs2, true),
             In::VmatmulAccMxu1 { vd, vs1, vs2 } => self.matmul(Mxu::Mxu1, vd, vs1, vs2, true),
 
-            // ---- DMA: DRAM {dma.base, x[rs]} <-> the VMEM line a word address names ----
+            // ---- DMA: bus address {dma.base, x[rs]} <-> the VMEM line a word address names ----
             In::DmaLoad { rd, rs1, rs2, .. } => {
-                let data = self.read_dram(self.dram_address(rs1), self.x(rs2) as usize)?;
+                let data = self.read_bus(self.bus_address(rs1), self.x(rs2) as usize)?;
                 self.write_vmem(self.line_address(self.x(rd)), &data)?;
             }
             In::DmaStore { rd, rs1, rs2, .. } => {
                 let start = self.line_address(self.x(rs1));
                 let data = self.read_vmem(start, self.x(rs2) as usize)?.to_vec();
-                self.write_dram(self.dram_address(rd), &data)?;
+                self.write_bus(self.bus_address(rd), &data)?;
             }
             In::DmaConfig { rs1, .. } => self.write_dma_base(self.x(rs1)),
         }
@@ -249,8 +254,8 @@ impl<const W: usize, const I: usize, const V: usize, const D: usize> ArchState<W
         ((words >> offset_bits) as usize & low_bits(bits(V / LINE_BYTES))) * LINE_BYTES
     }
 
-    // DMA's off-chip address
-    fn dram_address(&self, r: XReg) -> u64 {
+    // DMA's off-chip address: a physical address on the SoC bus (DRAM, or VMEM where it's mapped)
+    fn bus_address(&self, r: XReg) -> u64 {
         u64::from(self.read_dma_base()) << 32 | u64::from(self.x(r))
     }
 
@@ -291,6 +296,11 @@ impl<const W: usize, const I: usize, const V: usize, const D: usize> ArchState<W
     fn unary(&mut self, vd: MRegPair, vs: MRegPair, op: impl Fn(&Tensor) -> Tensor) {
         let result = op(&self.tile(vs));
         self.set_tile(vd, result);
+    }
+
+    // a lane-box op on each element
+    fn lane_box(&mut self, vd: MRegPair, vs: MRegPair, op: Unary) {
+        self.unary(vd, vs, |x| numerics::unary(op, x));
     }
 
     fn binary(
@@ -343,38 +353,12 @@ impl<const W: usize, const I: usize, const V: usize, const D: usize> ArchState<W
         } else {
             Tensor::zeros([width, width], (Kind::BFloat16, Device::Cpu))
         };
-        self.write_acc(unit, acc(vd), numerics::matmul(&a, &w, &c));
-    }
-}
-
-// the reference model's "pytorch" numerics: torch's arithmetic, FP32 for scaling and matmuls. A
-// scale is a raw ERF value, the power of two 2^(scale - 127)
-mod numerics {
-    use tch::{Kind, Tensor};
-
-    fn exponent(scale: u32) -> i32 {
-        (scale as i32 - 127).clamp(-128, 127)
-    }
-
-    // saturates to 448, keeping subnormals
-    pub fn to_fp8(x: &Tensor, scale: u32) -> Tensor {
-        let scaled = x.to_kind(Kind::Float) * 2f64.powi(-exponent(scale));
-        scaled.clamp(-448.0, 448.0).to_kind(Kind::Float8e4m3fn)
-    }
-
-    pub fn from_fp8(x: &Tensor, scale: u32) -> Tensor {
-        (x.to_kind(Kind::Float) * 2f64.powi(exponent(scale))).to_kind(Kind::BFloat16)
-    }
-
-    pub fn acc_to_fp8(x: &Tensor, scale: u32) -> Tensor {
-        let scaled = x.to_kind(Kind::Float) * 2f64.powi(exponent(scale));
-        scaled.clamp(-448.0, 448.0).to_kind(Kind::Float8e4m3fn)
-    }
-
-    // c + a @ b, rounded to BF16 once
-    pub fn matmul(a: &Tensor, b: &Tensor, c: &Tensor) -> Tensor {
-        let product = a.to_kind(Kind::Float).matmul(&b.to_kind(Kind::Float));
-        (product + c.to_kind(Kind::Float)).to_kind(Kind::BFloat16)
+        // mxu0 is the systolic array, mxu1 the inner-product trees
+        let matmul = match mxu {
+            Mxu::Mxu0 => numerics::systolic_matmul,
+            Mxu::Mxu1 => numerics::inner_product_matmul,
+        };
+        self.write_acc(unit, acc(vd), matmul(&a, &w, &c));
     }
 }
 
@@ -429,8 +413,20 @@ impl<const W: usize, const I: usize, const V: usize, const D: usize> FunctionalM
         self.read_dma_base()
     }
 
+    fn bus(&self, address: u64, len: u64) -> (Memory, u64) {
+        self.bus_target(address, len)
+    }
+
     fn pc(&self) -> u32 {
         self.read_pc()
+    }
+
+    fn fetch(&mut self) -> Option<Instruction> {
+        let insn = Instruction::decode(self.read_imem_word(self.read_pc())).ok();
+        if insn.is_none() {
+            self.halt(HaltCause::Illegal);
+        }
+        insn
     }
 
     fn execute(&mut self, insn: &Instruction, pc: u32) -> Result<Option<u32>, Fault> {

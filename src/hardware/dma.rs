@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use crate::hardware::dram::{Dram, DramModel};
 use crate::hardware::exu::{
@@ -14,12 +14,32 @@ pub struct DmaConfig {
     // largest transfer, in bytes
     pub max_bytes: u32,
     pub dram: Dram,
+    // VMEM's port on the SoC bus, for bus addresses mapped to VMEM (see ArchState::bus_target)
+    pub vmem_port: BusPort,
 }
 
 impl Default for DmaConfig {
     // the RTL: 32-byte beats, up to 4 KiB a transfer
     fn default() -> Self {
-        Self { beat_bytes: 32, max_bytes: 4096, dram: Dram::default() }
+        let (dram, vmem_port) = (Dram::default(), BusPort::default());
+        Self { beat_bytes: 32, max_bytes: 4096, dram, vmem_port }
+    }
+}
+
+// A memory's one port on the SoC bus: it takes a beat every "cycles_per_beat" cycles, the
+// channels' transfers taking turns, and a transfer completes "latency" cycles after its last beat.
+// VMEM's port has the lowest priority at the banks, so other traffic there slows it; that isn't
+// modeled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BusPort {
+    pub cycles_per_beat: u32,
+    pub latency: u32,
+}
+
+impl Default for BusPort {
+    // the RTL's VMEM port: a 32-byte request every 2 cycles, about 10 cycles there and back
+    fn default() -> Self {
+        Self { cycles_per_beat: 2, latency: 10 }
     }
 }
 
@@ -28,14 +48,16 @@ pub struct DmaUnit {
     pub vmem: VmemConfig,
     // DRAM and the traffic it has served
     dram: RefCell<Box<dyn DramModel>>,
+    // the first cycle VMEM's bus port is free to take another transfer
+    vmem_port_free: Cell<u64>,
 }
 
 // one transfer's operands
 struct Transfer {
     // a word address
     vmem: XReg,
-    // the low word of a byte address
-    dram: XReg,
+    // the low word of a bus address
+    bus: XReg,
     // bytes
     size: XReg,
     ch: Channel,
@@ -44,23 +66,30 @@ struct Transfer {
 
 impl DmaUnit {
     pub fn new(cfg: DmaConfig, vmem: VmemConfig, clock_ghz: f64) -> Self {
-        Self { cfg, vmem, dram: RefCell::new(cfg.dram.model(clock_ghz)) }
+        let dram = RefCell::new(cfg.dram.model(clock_ghz));
+        Self { cfg, vmem, dram, vmem_port_free: Cell::new(0) }
     }
 
     fn transfer(&self, state: &dyn FunctionalModel, t: Transfer) -> Result<Plan, PlanError> {
         let bytes = state.xreg(t.size);
         self.beats(bytes)?;
         let vmem = self.vmem_range(state.xreg(t.vmem), bytes)?;
-        let dram = self.dram_range(state.dma_base(), state.xreg(t.dram), bytes)?;
-        let (from, to) = if t.to_vmem { (dram, vmem) } else { (vmem, dram) };
+        let bus = self.bus_range(state, state.xreg(t.bus), bytes)?;
+        // the off-chip side goes over the SoC bus
+        let w = Window::once(1);
+        let (from, to) = if t.to_vmem {
+            (Access::read(bus, w).via(Resource::Bus), Access::write(vmem, w))
+        } else {
+            (Access::read(vmem, w), Access::write(bus, w).via(Resource::Bus))
+        };
         let accesses = vec![
             Access::read(xreg(t.vmem), Window::once(0)),
-            Access::read(xreg(t.dram), Window::once(0)),
+            Access::read(xreg(t.bus), Window::once(0)),
             Access::read(xreg(t.size), Window::once(0)),
-            Access::read(from, Window::once(1)),
-            Access::write(to, Window::once(1)),
+            from,
+            to,
         ];
-        // a cycle long until it issues and DRAM times it (see settle)
+        // a cycle long until it issues and what its bus side reaches times it (see settle)
         Ok(Plan::from(accesses).hold(Resource::DmaChannel(t.ch.idx()), 1, 1))
     }
 
@@ -86,14 +115,25 @@ impl DmaUnit {
         Ok(Loc::Mem { mem: Memory::Vmem, start, len: u64::from(bytes) })
     }
 
-    // {dma.base, x[rs]}. DRAM itself is the environment's, so only alignment is checked
-    fn dram_range(&self, base: u32, addr: u32, bytes: u32) -> Result<Loc, PlanError> {
-        let start = u64::from(base) << 32 | u64::from(addr);
-        if !start.is_multiple_of(u64::from(self.cfg.beat_bytes)) {
+    // {dma.base, x[rs]}, a physical address on the SoC bus, and what the bus maps it to. DRAM
+    // itself is the environment's, so only alignment is checked
+    fn bus_range(&self, state: &dyn FunctionalModel, x: u32, bytes: u32) -> Result<Loc, PlanError> {
+        let address = u64::from(state.dma_base()) << 32 | u64::from(x);
+        if !address.is_multiple_of(u64::from(self.cfg.beat_bytes)) {
             let why = "isn't aligned to a beat";
-            return Err(PlanError::BadAddress { mem: Memory::Dram, addr: start, why });
+            return Err(PlanError::BadAddress { mem: Memory::Dram, addr: address, why });
         }
-        Ok(Loc::Mem { mem: Memory::Dram, start, len: u64::from(bytes) })
+        let (mem, start) = state.bus(address, u64::from(bytes));
+        Ok(Loc::Mem { mem, start, len: u64::from(bytes) })
+    }
+
+    // the cycle a transfer of "beats" through VMEM's bus port, issued at "at", completes, after the
+    // transfers before it
+    fn vmem_port_transfer(&self, at: u64, beats: u32) -> u64 {
+        let port = self.cfg.vmem_port;
+        let done = at.max(self.vmem_port_free.get()) + u64::from(beats * port.cycles_per_beat);
+        self.vmem_port_free.set(done);
+        done + u64::from(port.latency)
     }
 
 }
@@ -118,11 +158,11 @@ impl ExecutionUnit for DmaUnit {
         use Instruction as I;
         let plan = match *insn {
             I::DmaLoad { rd, rs1, rs2, ch } => {
-                let t = Transfer { vmem: rd, dram: rs1, size: rs2, ch, to_vmem: true };
+                let t = Transfer { vmem: rd, bus: rs1, size: rs2, ch, to_vmem: true };
                 self.transfer(state, t)?
             }
             I::DmaStore { rd, rs1, rs2, ch } => {
-                let t = Transfer { vmem: rs1, dram: rd, size: rs2, ch, to_vmem: false };
+                let t = Transfer { vmem: rs1, bus: rd, size: rs2, ch, to_vmem: false };
                 self.transfer(state, t)?
             }
             // writes dma.base at issue, without the engine or a channel
@@ -134,21 +174,25 @@ impl ExecutionUnit for DmaUnit {
         Ok(vec![plan])
     }
 
-    // a transfer's length depends on the DRAM traffic before it, known once it issues
+    // a transfer's length depends on the traffic before it on the memory its bus side reaches,
+    // known once it issues
     fn settle(&self, insn: &Instruction, plan: Plan, at: u64) -> Plan {
         let load = match insn {
             Instruction::DmaLoad { .. } => true,
             Instruction::DmaStore { .. } => false,
             _ => return plan,
         };
-        let bytes = (plan.accesses.iter())
+        let (mem, bytes) = (plan.accesses.iter())
             .find_map(|a| match a.loc {
-                Loc::Mem { mem: Memory::Dram, len, .. } => Some(len),
+                Loc::Mem { mem, len, .. } if a.via.contains(&Resource::Bus) => Some((mem, len)),
                 _ => None,
             })
-            .expect("a transfer touches DRAM");
+            .expect("a transfer goes over the bus");
         let beats = (bytes / u64::from(self.cfg.beat_bytes)) as u32;
-        let retire = self.dram.borrow_mut().transfer(at, beats, load);
+        let retire = match mem {
+            Memory::Dram => self.dram.borrow_mut().transfer(at, beats, load),
+            Memory::Vmem => self.vmem_port_transfer(at, beats),
+        };
         lasting(plan, retire - at)
     }
 }

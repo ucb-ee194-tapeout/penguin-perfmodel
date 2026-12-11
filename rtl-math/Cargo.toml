@@ -1,0 +1,8 @@
+[package]
+name = "rtl-math"
+version = "0.1.0"
+edition = "2024"
+description = "The Atlas RTL's arithmetic, bit for bit, on raw BF16 and E4M3 encodings"
+
+# No dependencies, by design: this knows nothing about the performance model.
+[dependencies]

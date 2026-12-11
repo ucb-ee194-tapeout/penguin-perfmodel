@@ -1,13 +1,12 @@
-// issue stage 
-// plan + socreboard check + interlock check
-// whether a hazard stalls issue or is a schedule error is determined by interlock policy
+// The issue stage: an instruction's unit plans it, the scoreboard checks the plans, and the
+// interlock policy decides whether a hazard stalls issue or is a schedule error
 
 use std::fmt;
 
 use crate::hardware::alu::{AluConfig, ScalarUnit};
 use crate::hardware::dma::{DmaConfig, DmaUnit};
 use crate::hardware::exu::{ExecutionUnit, FunctionalModel, Plan, PlanError, Resource};
-use crate::hardware::fetch::{FetchConfig, Fetched, InstructionFetch};
+use crate::hardware::fetch::{FetchConfig, InstructionFetch};
 use crate::hardware::lsu::{LoadStoreUnit, LsuConfig};
 use crate::hardware::mxu::{MatrixUnit, MxuConfig};
 use crate::hardware::scoreboard::{Hazard, InsnId, Scoreboard};
@@ -107,7 +106,7 @@ pub struct Run {
     pub stop: Stop,
 }
 
-impl Run { 
+impl Run {
     pub fn into_result(self) -> Result<Run, ScheduleError> {
         match self.stop {
             Stop::Error(error) => Err(error),
@@ -119,20 +118,17 @@ impl Run {
 // why a run stopped
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stop {
-    // an ecall or ebreak issued
+    // an ecall or ebreak issued, or the next instruction was illegal (as past the end of a
+    // program, where IMEM reads zero)
     Halt(HaltCause),
     // the next instruction would have issued at or past `max_cycles`
     MaxCycles,
-    // fetch ran past the end of the program
-    End,
     // an instruction couldn't issue
     Error(ScheduleError),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScheduleError {
-    // more instructions than instruction memory holds
-    ProgramTooLarge { words: usize, imem_words: u32 },
     // a branch or jump in a taken branch's delay slot, which the hardware treats as illegal
     DelaySlot { id: InsnId, insn: Instruction },
     // the functional model faulted: an access the hardware asserts on
@@ -152,9 +148,6 @@ impl fmt::Display for ScheduleError {
             hazards.iter().map(Hazard::to_string).collect::<Vec<_>>().join("; ")
         };
         match self {
-            Self::ProgramTooLarge { words, imem_words } => {
-                write!(f, "{words} instructions don't fit in a {imem_words}-word IMEM")
-            }
             Self::DelaySlot { id, insn } => write!(f, "#{id} {insn}: control flow in a delay slot"),
             Self::Fault { id, insn, fault } => write!(f, "#{id} {insn}: {fault}"),
             Self::Plan { id, insn, error } => write!(f, "#{id} {insn}: {error}"),
@@ -169,22 +162,6 @@ impl fmt::Display for ScheduleError {
 }
 
 impl std::error::Error for ScheduleError {}
-
-
-pub fn transfers_control(insn: &Instruction) -> bool {
-    use Instruction as I;
-    matches!(
-        insn,
-        I::Beq { .. }
-            | I::Bne { .. }
-            | I::Blt { .. }
-            | I::Bge { .. }
-            | I::Bltu { .. }
-            | I::Bgeu { .. }
-            | I::Jal { .. }
-            | I::Jalr { .. }
-    )
-}
 
 pub struct Core<F> {
     cfg: CoreConfig,
@@ -229,7 +206,7 @@ impl<F: FunctionalModel> Core<F> {
         }
     }
 
-    // the stages of every instruction issued since `load`; empty unless `CoreConfig::trace`
+    // the stages of every instruction the last run issued; empty unless `CoreConfig::trace`
     pub fn trace(&self) -> &[Traced] {
         &self.trace
     }
@@ -238,68 +215,53 @@ impl<F: FunctionalModel> Core<F> {
         &self.state
     }
 
-    // to preload memory or set the PC before a run
+    // to load a program, preload memory or set the PC before a run
     pub fn state_mut(&mut self) -> &mut F {
         &mut self.state
     }
 
-    // runs "program" from the architectural state's PC until it stops, for whatever reason: an
-    // error ends the run with what issued before it
-    pub fn run(&mut self, program: &[Instruction]) -> Run {
-        let mut issued = Vec::new();
-        let stop = match self.load(program) {
-            Err(error) => Stop::Error(error),
-            Ok(()) => {
-                while let Some(Ok(insn)) = self.step() {
-                    issued.push(insn);
-                }
-                self.stop.clone().expect("a run stops for a reason")
-            }
-        };
+    // runs the program in the architectural state's IMEM from its PC until it stops, for whatever
+    // reason: an error ends the run with what issued before it
+    pub fn run(&mut self) -> Run {
+        self.reset();
+        let issued: Vec<Issued> = std::iter::from_fn(|| self.step()).collect();
         let cycles = issued.iter().map(|i| i.done + 1).max().unwrap_or(0);
         let cycles = self.cfg.max_cycles.map_or(cycles, |max| cycles.min(max));
+        let stop = self.stop.take().expect("a run stops for a reason");
         Run { issued, cycles, stop }
     }
 
-    // restarts timing with "program" in instruction memory from word 0, fetching from the
-    // architectural state's PC. Architectural state is the functional model's
-    pub fn load(&mut self, program: &[Instruction]) -> Result<(), ScheduleError> {
-        let imem_words = self.cfg.fetch.imem_words;
-        if program.len() > imem_words as usize {
-            return Err(ScheduleError::ProgramTooLarge { words: program.len(), imem_words });
-        }
+    // restarts timing from cycle 0
+    fn reset(&mut self) {
         self.fetch = InstructionFetch::new(self.cfg.fetch);
-        self.fetch.load(program);
-        self.fetch.jump(self.state.pc());
         self.sb = Scoreboard::new(self.cfg.mrf_banks, self.cfg.vmem);
         // restart the DMA's random DRAM timing so a run is reproducible
         self.dma = DmaUnit::new(self.cfg.dma, self.cfg.vmem, self.cfg.clock_ghz);
         (self.next_issue, self.next_id, self.stop) = (0, 0, None);
         self.trace.clear();
-        Ok(())
     }
 
-    // fetches and issues the next instruction; None once the run has stopped (see `Stop`)
-    pub fn step(&mut self) -> Option<Result<Issued, ScheduleError>> {
-        if self.stop.is_some() {
+    // fetches and issues the next instruction
+    // None once the run has stopped, with "stop" saying why
+    fn step(&mut self) -> Option<Issued> {
+        // nothing issues before it's ready, and an illegal word halts the core as it would issue
+        if self.stop.is_some() || self.out_of_cycles(self.fetch.ready()) {
             return None;
         }
-        let Some(fetched) = self.fetch.next() else {
-            self.stop = Some(Stop::End);
+        let pc = self.state.pc();
+        let Some(insn) = self.state.fetch() else {
+            self.stop = Some(Stop::Halt(HaltCause::Illegal));
             return None;
         };
-        let issued = self.issue(fetched);
-        if let Err(error) = &issued {
-            self.stop = Some(Stop::Error(error.clone()));
-        }
-        issued.transpose()
+        self.issue(pc, insn).unwrap_or_else(|error| {
+            self.stop = Some(Stop::Error(error));
+            None
+        })
     }
 
-    fn issue(
-        &mut self,
-        Fetched { pc, insn, ready }: Fetched,
-    ) -> Result<Option<Issued>, ScheduleError> {
-        let id = self.next_id;
+    // issues "insn", from word address "pc", as early as the interlocks allow
+    fn issue(&mut self, pc: u32, insn: Instruction) -> Result<Option<Issued>, ScheduleError> {
+        let (id, ready) = (self.next_id, self.fetch.ready());
         if self.fetch.in_delay_slot() && transfers_control(&insn) {
             return Err(ScheduleError::DelaySlot { id, insn });
         }
@@ -314,12 +276,8 @@ impl<F: FunctionalModel> Core<F> {
         let plans: Vec<Plan> = legal.iter().map(|&i| all[i].clone()).collect();
 
         // ecall and ebreak halt as they reach issue, without waiting out a delay
-        let halts = match insn {
-            Instruction::Ecall {} => Some(HaltCause::Ecall),
-            Instruction::Ebreak {} => Some(HaltCause::Ebreak),
-            _ => None,
-        };
-        let wanted = if halts.is_some() { ready } else { ready.max(self.next_issue) };
+        let halt = halt(&insn);
+        let wanted = if halt.is_some() { ready } else { ready.max(self.next_issue) };
         // dma.wait holds issue until its channel is free, whatever the interlock policy
         let fence = match insn {
             Instruction::DmaWait { ch } => self.sb.free_from(Resource::DmaChannel(ch.idx())),
@@ -327,8 +285,7 @@ impl<F: FunctionalModel> Core<F> {
         };
         let interlocks = self.cfg.interlocks;
         let (at, i) = self.sb.earliest(&plans, wanted.max(fence), |h| interlocks.stalls(h));
-        if self.cfg.max_cycles.is_some_and(|max| at >= max) {
-            self.stop = Some(Stop::MaxCycles);
+        if self.out_of_cycles(at) {
             return Ok(None);
         }
         let hazards = self.sb.conflicts(&plans[i], at);
@@ -347,15 +304,24 @@ impl<F: FunctionalModel> Core<F> {
         }
         self.sb.commit(&plan, at, id);
         self.sb.retire(at);
-        self.fetch.issued(at, target);
-        self.state.set_pc(self.fetch.pc());
+        let next = self.fetch.issued(pc, at, target);
+        self.state.set_pc(next);
 
         let delay = delay(&insn);
         self.next_issue = at + 1 + delay;
         self.next_id += 1;
-        self.stop = halts.map(Stop::Halt);
+        self.stop = halt.map(Stop::Halt);
         let done = at + u64::from(plan.end()).max(delay);
         Ok(Some(Issued { id, pc, insn, wanted, at, plan: legal[i], done, target }))
+    }
+
+    // stops the run if cycle "at" is at or past `max_cycles`
+    fn out_of_cycles(&mut self, at: u64) -> bool {
+        let out = self.cfg.max_cycles.is_some_and(|max| at >= max);
+        if out {
+            self.stop = Some(Stop::MaxCycles);
+        }
+        out
     }
 
     fn unit(&self, exu: Exu) -> &dyn ExecutionUnit {
@@ -378,4 +344,28 @@ fn delay(insn: &Instruction) -> u64 {
         Instruction::Delay { imm } => u64::from(imm.zext()),
         _ => 0,
     }
+}
+
+// why "insn" halts the core, if it does
+fn halt(insn: &Instruction) -> Option<HaltCause> {
+    match insn {
+        Instruction::Ecall {} => Some(HaltCause::Ecall),
+        Instruction::Ebreak {} => Some(HaltCause::Ebreak),
+        _ => None,
+    }
+}
+
+fn transfers_control(insn: &Instruction) -> bool {
+    use Instruction as I;
+    matches!(
+        insn,
+        I::Beq { .. }
+            | I::Bne { .. }
+            | I::Blt { .. }
+            | I::Bge { .. }
+            | I::Bltu { .. }
+            | I::Bgeu { .. }
+            | I::Jal { .. }
+            | I::Jalr { .. }
+    )
 }

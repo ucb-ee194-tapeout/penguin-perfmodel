@@ -1,7 +1,6 @@
 
 use crate::configs::HardwareConfig;
 use crate::hardware::core::CoreConfig;
-use crate::hardware::fetch::FetchConfig;
 use crate::hardware::vmem::VmemConfig;
 use crate::isa::arch_state::ArchState;
 
@@ -17,6 +16,8 @@ pub(super) const VMEM_BANK_BYTES: usize = 256 << 10;
 // a 64 GiB DRAM window, as in the RTL simulation (stored only where written)
 pub(super) const DRAM_BASE: u64 = 0x8000_0000;
 pub(super) const DRAM_BYTES: usize = 64 << 30;
+// SoC bus maps VMEM here
+pub(super) const VMEM_BUS_BASE: Option<u64> = Some(0x2000_0000);
 // DRAM's timing is in nanoseconds
 pub(super) const CLOCK_GHZ: f64 = 0.5;
 
@@ -31,12 +32,11 @@ impl HardwareConfig for Atlas {
             bank_bytes: VMEM_BANK_BYTES as u32,
             banks: VMEM_BANKS as u8,
         };
-        let fetch = FetchConfig { imem_words: (IMEM_BYTES / 4) as u32, ..FetchConfig::default() };
-        CoreConfig { clock_ghz: CLOCK_GHZ, vmem, fetch, ..CoreConfig::default(WIDTH as u32) }
+        CoreConfig { clock_ghz: CLOCK_GHZ, vmem, ..CoreConfig::default(WIDTH as u32) }
     }
 
     fn state() -> Self::State {
-        Self::State::new().with_dram_base(DRAM_BASE)
+        Self::State::new().with_dram_base(DRAM_BASE).with_vmem_bus_base(VMEM_BUS_BASE)
     }
 }
 

@@ -1,9 +1,5 @@
-// Runs a program through the timing model and the functional model, and reports it the way the
-// Python reference model does. It's built for one hardware configuration (src/configs): atlas,
-// or the one NPU_CONFIG names at build time.
-//
 //   cargo run                                built-in example program
-//   cargo run -- program.bin                 raw little-endian instruction words
+//   cargo run -- program.bin                 raw little-endian instruction words, into IMEM at 0
 //   cargo run -- [program.bin] --interlocked stall on hazards instead of reporting them
 //   cargo run -- [program.bin] -o trace.log  also write a pipeline trace (Kanata, for Konata)
 //   cargo run -- [program.bin] --json out.json  also write the results as JSON
@@ -11,9 +7,14 @@
 //   cargo run -- [program.bin] --pc N        start at word address N instead of 0
 //   cargo run -- [program.bin] --dram FILE@ADDR  preload a file's bytes at a DRAM physical address
 //   cargo run -- [program.bin] --vmem FILE@OFFSET  preload a file's bytes at a VMEM byte offset
+//   cargo run -- [program.bin] --dump-dram FILE@ADDR:LEN  after the run, write LEN bytes of DRAM
+//                                            from a physical address to a file
+//   cargo run -- [program.bin] --dump-vmem FILE@OFFSET:LEN  after the run, write LEN bytes of VMEM
+//                                            from a byte offset to a file
 //   NPU_CONFIG=name cargo run -- ...         build for another configuration
+//   cargo run --features rtl-numerics -- ... compute as the RTL does, bit for bit, not as PyTorch
 //
-// --dram and --vmem repeat; numbers are decimal or 0x hex.
+// --dram, --vmem, --dump-dram and --dump-vmem repeat; numbers are decimal or 0x hex.
 
 use std::fmt::Write;
 use std::process::ExitCode;
@@ -21,7 +22,9 @@ use std::time::Instant;
 
 use npu_model_rs::configs::{self, HardwareConfig, Selected};
 use npu_model_rs::hardware::core::{Core, Interlocks, Run, Stop};
+use npu_model_rs::hardware::exu::Memory;
 use npu_model_rs::isa::arch_state::HaltCause;
+use npu_model_rs::isa::numerics;
 use npu_model_rs::isa::{Imm12, Instruction as I, Mnemonic, acc, e, m, mp, w};
 use npu_model_rs::stats::{Stats, UNITS};
 use tch::Kind;
@@ -30,7 +33,8 @@ type State = <Selected as HardwareConfig>::State;
 
 const USAGE: &str = "usage: npu-model-rs [program.bin] [--interlocked] [-o|--output trace.log] \
                      [--json out.json] [--max-cycles N] [--pc N] [--dram FILE@ADDR]... \
-                     [--vmem FILE@OFFSET]...";
+                     [--vmem FILE@OFFSET]... [--dump-dram FILE@ADDR:LEN]... \
+                     [--dump-vmem FILE@OFFSET:LEN]...";
 
 fn main() -> ExitCode {
     let usage = || {
@@ -40,6 +44,7 @@ fn main() -> ExitCode {
     let (mut interlocks, mut max_cycles, mut pc) = (Interlocks::NONE, None, 0);
     let (mut trace_path, mut json_path) = (None, None);
     let (mut dram, mut vmem, mut paths) = (Vec::new(), Vec::new(), Vec::new());
+    let mut dumps = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -58,6 +63,14 @@ fn main() -> ExitCode {
             },
             "--vmem" => match args.next().as_deref().and_then(preload) {
                 Some(at) => vmem.push(at),
+                None => return usage(),
+            },
+            "--dump-dram" => match args.next().and_then(|arg| dump(Memory::Dram, &arg)) {
+                Some(range) => dumps.push(range),
+                None => return usage(),
+            },
+            "--dump-vmem" => match args.next().and_then(|arg| dump(Memory::Vmem, &arg)) {
+                Some(range) => dumps.push(range),
                 None => return usage(),
             },
             "-o" | "--output" => match args.next() {
@@ -87,7 +100,7 @@ fn main() -> ExitCode {
     };
     let mut state = Selected::state();
     state.write_pc(pc);
-    if let Err(err) = preload_memory(&mut state, &dram, &vmem) {
+    if let Err(err) = preload_memory(&mut state, &program, &dram, &vmem) {
         eprintln!("{err}");
         return ExitCode::FAILURE;
     }
@@ -95,9 +108,10 @@ fn main() -> ExitCode {
     let rule = "=".repeat(60);
     println!("{rule}\nNPU Performance Model - Simulation\n{rule}\n");
     println!("ISA loaded with {} operations", Mnemonic::COUNT);
-    println!("Program loaded with {} instructions", program.len());
+    println!("Program loaded with {} instructions", program.len() / 4);
     println!("\nHardware configured:");
-    println!("  - Configuration: {} (tile {w}x{w})", configs::NAME, w = State::WIDTH);
+    let (config, numerics, w) = (configs::NAME, numerics::NAME, State::WIDTH);
+    println!("  - Configuration: {config} (tile {w}x{w}, {numerics} numerics)");
     println!("  - Fetch width: 1 instruction/cycle (in-order)");
     let units: Vec<String> = UNITS.iter().map(|(_, ty, name)| format!("'{ty}({name})'")).collect();
     println!("  - Execution units: [{}]", units.join(", "));
@@ -109,7 +123,7 @@ fn main() -> ExitCode {
     (cfg.interlocks, cfg.trace, cfg.max_cycles) = (interlocks, trace_path.is_some(), max_cycles);
     let mut core = Core::new(cfg, state);
     let start = Instant::now();
-    let run = core.run(&program);
+    let run = core.run();
     let wall_seconds = start.elapsed().as_secs_f64();
     let stats = run.stats();
     let mut status = ExitCode::SUCCESS;
@@ -119,6 +133,10 @@ fn main() -> ExitCode {
             status = ExitCode::FAILURE;
         }
         _ => report(&stats, core.state()),
+    }
+    if let Err(err) = dump_memory(core.state(), &dumps) {
+        eprintln!("{err}");
+        return ExitCode::FAILURE;
     }
     if let Some(path) = json_path {
         let name = paths.first().map_or("(built-in example)", String::as_str);
@@ -156,12 +174,22 @@ fn preload(arg: &str) -> Option<(String, u64)> {
     Some((path.to_owned(), number(at)?))
 }
 
-// each file's bytes at its DRAM physical address or VMEM byte offset
+// FILE@ADDR:LEN: a file to dump a memory's bytes into, where they start, and how many
+fn dump(memory: Memory, arg: &str) -> Option<(Memory, String, u64, u64)> {
+    let (path, range) = arg.rsplit_once('@')?;
+    let (at, len) = range.split_once(':')?;
+    Some((memory, path.to_owned(), number(at)?, number(len)?))
+}
+
+// the program at IMEM word 0 and each file's bytes at its DRAM physical address or VMEM byte
+// offset
 fn preload_memory(
     state: &mut State,
+    program: &[u8],
     dram: &[(String, u64)],
     vmem: &[(String, u64)],
 ) -> Result<(), String> {
+    state.write_imem(0, program).map_err(|fault| format!("program: {fault}"))?;
     let read = |path: &str| std::fs::read(path).map_err(|err| format!("{path}: {err}"));
     for (path, at) in dram {
         state.write_dram(*at, &read(path)?).map_err(|fault| format!("{path}: {fault}"))?;
@@ -169,6 +197,20 @@ fn preload_memory(
     for (path, at) in vmem {
         let at = usize::try_from(*at).map_err(|_| format!("{path}: VMEM offset {at:#x}"))?;
         state.write_vmem(at, &read(path)?).map_err(|fault| format!("{path}: {fault}"))?;
+    }
+    Ok(())
+}
+
+// each dump's bytes, from DRAM at a physical address or VMEM at a byte offset, into its file
+fn dump_memory(state: &State, dumps: &[(Memory, String, u64, u64)]) -> Result<(), String> {
+    for (memory, path, at, len) in dumps {
+        let bytes = match memory {
+            Memory::Dram => state.read_dram(*at, *len as usize),
+            Memory::Vmem => state.read_vmem(*at as usize, *len as usize).map(<[u8]>::to_vec),
+        };
+        let bytes = bytes.map_err(|fault| format!("{path}: {fault}"))?;
+        std::fs::write(path, bytes).map_err(|err| format!("{path}: {err}"))?;
+        println!("\n{memory} [{at:#x}..{:#x}) written to: {path}", at + len);
     }
     Ok(())
 }
@@ -210,7 +252,6 @@ fn json(program: &str, run: &Run, stats: &Stats, pc: u32, wall_seconds: f64) -> 
     let (stop, halt, error) = match &run.stop {
         Stop::Halt(cause) => ("halt", quoted(halt_name(*cause)), null()),
         Stop::MaxCycles => ("max_cycles", null(), null()),
-        Stop::End => ("end", null(), null()),
         Stop::Error(err) => ("error", null(), quoted(&err.to_string())),
     };
     let utilization: Vec<String> = (stats.units.iter())
@@ -219,6 +260,7 @@ fn json(program: &str, run: &Run, stats: &Stats, pc: u32, wall_seconds: f64) -> 
     let fields = [
         ("program", quoted(program)),
         ("hardware", quoted(configs::NAME)),
+        ("numerics", quoted(numerics::NAME)),
         ("tile", State::WIDTH.to_string()),
         ("cycles", stats.cycles.to_string()),
         ("instructions", stats.instructions.to_string()),
@@ -275,26 +317,20 @@ fn torch_uint8(bytes: &[u8]) -> String {
     format!("tensor([{body}], dtype=torch.uint8)")
 }
 
-// a program binary: instruction words, little-endian
-fn load(path: &str) -> Result<Vec<I>, String> {
+// a program binary: instruction words, little-endian. They're decoded as they're fetched, so an
+// illegal one halts the run there, as on the hardware.
+fn load(path: &str) -> Result<Vec<u8>, String> {
     let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
     if bytes.len() % 4 != 0 {
         return Err(format!("{} bytes isn't a whole number of instructions", bytes.len()));
     }
-    (bytes.as_chunks::<4>().0.iter().enumerate())
-        .map(|(i, &word)| {
-            I::decode(u32::from_le_bytes(word)).map_err(|err| format!("instruction {i}: {err}"))
-        })
-        .collect()
+    Ok(bytes)
 }
 
-// Two MXU0 tiles double-buffered across both weight slots, the first result unpacked and
-// exponentiated by the VPU as it's popped. Statically scheduled: the delays are the stalls an
-// interlocked machine would take.
-fn example() -> Vec<I> {
+fn example() -> Vec<u8> {
     let imm = |v| Imm12::new(v).unwrap();
     let delay = |n| I::Delay { imm: imm(n) };
-    vec![
+    let program = [
         I::Seli { rd: e(1), imm: imm(0) },
         I::VmatpushWeightMxu0 { vd: w(0), vs1: m(0) },
         I::VmatmulMxu0 { vd: acc(0), vs1: m(2), vs2: w(0) },
@@ -309,5 +345,6 @@ fn example() -> Vec<I> {
         I::VexpBf16 { vd: mp(14), vs1: mp(12) },
         delay(24),
         I::VmatpopFp8AccMxu0 { vd: m(11), vs2: acc(1), es1: e(1) },
-    ]
+    ];
+    program.iter().flat_map(|insn| insn.encode().to_le_bytes()).collect()
 }

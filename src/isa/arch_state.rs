@@ -3,6 +3,8 @@ use std::fmt;
 use std::ops::Range;
 
 use tch::{Device, Kind, Tensor};
+
+use crate::hardware::exu::Memory;
 // define all architectural state here
 // scalar registers, scaling registers, tensor registers, buffers (accmulation, weight), DMA channels
 
@@ -176,6 +178,8 @@ pub enum HaltCause {
 // an architectural access the hardware would assert on
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fault {
+    // IMEM bytes [start, start + len) run past the end of IMEM
+    Imem { start: u64, len: u64 },
     // VMEM bytes [start, start + len) run past the end of VMEM
     Vmem { start: u64, len: u64 },
     // bytes [address, address + len) leave the DRAM window
@@ -185,6 +189,9 @@ pub enum Fault {
 impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Self::Imem { start, len } => {
+                write!(f, "imem [{start:#x}..{:#x}) runs past the end of IMEM", start + len)
+            }
             Self::Vmem { start, len } => {
                 write!(f, "vmem [{start:#x}..{:#x}) runs past the end of VMEM", start + len)
             }
@@ -274,6 +281,8 @@ pub struct ArchState<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const V
     dram: PagedMemory,
     // physical address of DRAM's first byte
     dram_base: u64,
+    // the physical address the SoC bus maps VMEM to, if it does
+    vmem_bus_base: Option<u64>,
 }
 
 impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize, const DRAM_SIZE: usize> Default
@@ -296,6 +305,12 @@ impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize,
         self
     }
 
+    // the same state with the SoC bus mapping VMEM to physical address "base", or not at all
+    pub fn with_vmem_bus_base(mut self, base: Option<u64>) -> Self {
+        self.vmem_bus_base = base;
+        self
+    }
+
     // everything zeroed
     pub fn new() -> Self {
         let width = MACHINE_WIDTH as i64;
@@ -314,6 +329,7 @@ impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize,
             vmem: zeroed(),
             dram: PagedMemory::default(),
             dram_base: DRAM_BASE,
+            vmem_bus_base: Some(VMEM_BASE),
         }
     }
 
@@ -343,8 +359,9 @@ impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize,
         self.pc
     }
 
+    // the PC addresses IMEM's words, and wraps within them
     pub fn write_pc(&mut self, pc: u32) {
-        self.pc = pc;
+        self.pc = pc % (IMEM_SIZE / 4) as u32;
     }
 
     pub fn read_dma_base(&self) -> u32 {
@@ -377,7 +394,11 @@ impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize,
         self.halted
     }
 
+    // an illegal instruction's PC goes in CSR_ILLEGAL_PC
     pub fn halt(&mut self, cause: HaltCause) {
+        if cause == HaltCause::Illegal {
+            self.csrs[csr_index(CSR_ILLEGAL_PC)] = self.pc;
+        }
         self.halted = Some(cause);
     }
 
@@ -421,6 +442,20 @@ impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize,
         &mut self.imem
     }
 
+    // the instruction word at word address `pc`
+    pub fn read_imem_word(&self, pc: u32) -> u32 {
+        let at = 4 * (pc as usize % (IMEM_SIZE / 4));
+        u32::from_le_bytes(self.imem[at..at + 4].try_into().expect("four bytes"))
+    }
+
+    // a program's words, little-endian, from IMEM byte offset `start`
+    pub fn write_imem(&mut self, start: usize, data: &[u8]) -> Result<(), Fault> {
+        let fault = Fault::Imem { start: start as u64, len: data.len() as u64 };
+        let end = start.checked_add(data.len()).filter(|&end| end <= IMEM_SIZE).ok_or(fault)?;
+        self.imem[start..end].copy_from_slice(data);
+        Ok(())
+    }
+
     // `len` bytes at VMEM byte offset `start`
     pub fn read_vmem(&self, start: usize, len: usize) -> Result<&[u8], Fault> {
         Ok(&self.vmem[vmem_range::<VMEM_SIZE>(start, len)?])
@@ -439,6 +474,34 @@ impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize,
     pub fn write_dram(&mut self, address: u64, data: &[u8]) -> Result<(), Fault> {
         self.dram.write(dram_offset::<DRAM_SIZE>(self.dram_base, address, data.len())?, data);
         Ok(())
+    }
+
+    // where a bus target actually lands
+    pub fn bus_target(&self, address: u64, len: u64) -> (Memory, u64) {
+        let holds = |base: u64| {
+            let end = address.checked_add(len);
+            address >= base && end.is_some_and(|end| end <= base + VMEM_SIZE as u64)
+        };
+        match self.vmem_bus_base.filter(|&base| holds(base)) {
+            Some(base) => (Memory::Vmem, address - base),
+            None => (Memory::Dram, address),
+        }
+    }
+
+    // read from bus
+    pub fn read_bus(&self, address: u64, len: usize) -> Result<Vec<u8>, Fault> {
+        match self.bus_target(address, len as u64) {
+            (Memory::Vmem, start) => Ok(self.read_vmem(start as usize, len)?.to_vec()),
+            (Memory::Dram, address) => self.read_dram(address, len),
+        }
+    }
+
+    // write to bus
+    pub fn write_bus(&mut self, address: u64, data: &[u8]) -> Result<(), Fault> {
+        match self.bus_target(address, data.len() as u64) {
+            (Memory::Vmem, start) => self.write_vmem(start as usize, data),
+            (Memory::Dram, address) => self.write_dram(address, data),
+        }
     }
 }
 

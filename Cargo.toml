@@ -6,10 +6,19 @@ edition = "2024"
 [workspace]
 # atlas-isa is the ISA alone, without libtorch; this package is the model built on it
 members = ["atlas-isa"]
+members = ["rtl-math"]
+# plain `cargo test` and `cargo clippy` cover rtl-math too
+default-members = [".", "rtl-math"]
+
+[features]
+# compute with the RTL's numerics, bit for bit, instead of PyTorch's (src/isa/numerics)
+rtl-numerics = []
 
 [dependencies]
 atlas-isa = { path = "atlas-isa" }
 bytemuck = "1.25.2"
+# the RTL's arithmetic on raw bits, used when built with `rtl-numerics`
+rtl-math = { path = "rtl-math" }
 # `download-libtorch` makes torch-sys fetch the matching libtorch (2.15.0) into target/ at build
 # time, so no manual install or LIBTORCH env var is needed. Setting LIBTORCH still overrides it.
 tch = { version = "0.27.0", features = ["download-libtorch"] }

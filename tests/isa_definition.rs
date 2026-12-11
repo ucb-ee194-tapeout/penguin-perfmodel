@@ -1,7 +1,8 @@
 // ISA semantics on the architectural state, and the functional model driving the timing core.
 use npu_model_rs::hardware::core::{Core, CoreConfig, Interlocks};
-use npu_model_rs::hardware::core::ScheduleError;
-use npu_model_rs::isa::arch_state::{ArchState, CSR_STATUS, Fault, HaltCause};
+use npu_model_rs::hardware::core::{ScheduleError, Stop};
+use npu_model_rs::hardware::exu::Memory;
+use npu_model_rs::isa::arch_state::{ArchState, CSR_ILLEGAL_PC, CSR_STATUS, Fault, HaltCause};
 use npu_model_rs::isa::{
     BImm, Imm12, Imm16, Imm20, Instruction as I, JImm, UImm5, acc, ch, e, m, mp, w, x,
 };
@@ -21,6 +22,14 @@ fn run(state: &mut State, program: &[I]) {
     for insn in program {
         state.exec(insn, 0).unwrap();
     }
+}
+
+// zeroed state with "program" in IMEM from word 0
+fn loaded(program: &[I]) -> State {
+    let mut state = State::new();
+    let words: Vec<u8> = program.iter().flat_map(|insn| insn.encode().to_le_bytes()).collect();
+    state.write_imem(0, &words).unwrap();
+    state
 }
 
 fn floats(t: &Tensor) -> Vec<f32> {
@@ -234,6 +243,96 @@ fn dma_moves_bytes_between_dram_and_vmem() {
 }
 
 #[test]
+fn dma_reaches_vmem_where_the_bus_maps_it() {
+    // the SoC bus maps VMEM to [0x2000_0000, 0x2018_0000)
+    let mut s = State::new();
+    assert_eq!(s.bus_target(0x2000_0000, 0x18_0000), (Memory::Vmem, 0));
+    assert_eq!(s.bus_target(0x2017_ffe0, 64), (Memory::Dram, 0x2017_ffe0));
+    let data: Vec<u8> = (0..64).map(|i| (i * 5 + 1) as u8).collect();
+    s.write_vmem(0x800, &data).unwrap();
+    run(
+        &mut s,
+        &[
+            I::Addi { rd: x(1), rs1: x(0), imm: imm(0x200) }, // VMEM word 0x200: byte 0x800
+            I::Lui { rd: x(2), imm: Imm20::new(0x20001).unwrap() }, // bus 0x2000_1000
+            I::Addi { rd: x(3), rs1: x(0), imm: imm(64) },
+            I::Addi { rd: x(4), rs1: x(0), imm: imm(0x600) }, // VMEM word 0x600: byte 0x1800
+            I::DmaStore { rd: x(2), rs1: x(1), rs2: x(3), ch: ch(0) },
+            I::DmaLoad { rd: x(4), rs1: x(2), rs2: x(3), ch: ch(1) },
+        ],
+    );
+    assert_eq!(s.read_vmem(0x1000, 64).unwrap(), &data[..]);
+    assert_eq!(s.read_vmem(0x1800, 64).unwrap(), &data[..]);
+
+    // VMEM's last line is on the bus; a range running past it is DRAM's, which isn't there
+    run(
+        &mut s,
+        &[
+            I::Lui { rd: x(5), imm: Imm20::new(0x20180).unwrap() },
+            I::Addi { rd: x(5), rs1: x(5), imm: imm(-32) }, // bus 0x2017_ffe0
+            I::Addi { rd: x(6), rs1: x(0), imm: imm(32) },
+            I::DmaStore { rd: x(5), rs1: x(1), rs2: x(6), ch: ch(0) },
+        ],
+    );
+    assert_eq!(s.read_vmem(0x17_ffe0, 32).unwrap(), &data[..32]);
+    let store = I::DmaStore { rd: x(5), rs1: x(1), rs2: x(3), ch: ch(0) };
+    assert_eq!(s.exec(&store, 0), Err(Fault::Dram { address: 0x2017_ffe0, len: 64 }));
+    // DMA's high address word moves the same low word off the window
+    run(
+        &mut s,
+        &[I::Addi { rd: x(7), rs1: x(0), imm: imm(1) }, I::DmaConfig { rs1: x(7), ch: ch(0) }],
+    );
+    let load = I::DmaLoad { rd: x(4), rs1: x(2), rs2: x(3), ch: ch(0) };
+    assert_eq!(s.exec(&load, 0), Err(Fault::Dram { address: 0x1_2000_1000, len: 64 }));
+    // without the mapping, it's all DRAM
+    let s = State::new().with_vmem_bus_base(None);
+    assert_eq!(s.bus_target(0x2000_1000, 64), (Memory::Dram, 0x2000_1000));
+}
+
+#[test]
+fn dma_through_the_bus_shares_vmems_bus_port() {
+    // x1, x4, x8: VMEM word addresses (bytes 0x800, 0x4000, 0x4_1000); x2, x5, x7: bus addresses
+    // (VMEM bytes 0x1000, 0x3000, 0x4_0000); x3: 1 KiB, which is 32 beats
+    let regs = [
+        (1, 0x200),
+        (2, 0x2000_1000),
+        (3, 1024),
+        (4, 0x1000),
+        (5, 0x2000_3000),
+        (6, 0x400),
+        (7, 0x2004_0000),
+        (8, 0x1_0400),
+    ];
+    let run = |interlocks, program: &[I]| {
+        let mut state = loaded(program);
+        for (r, value) in regs {
+            state.write_xrf(r, value);
+        }
+        let cfg = CoreConfig { interlocks, ..CoreConfig::default(32) };
+        let mut core = Core::new(cfg, state);
+        let run = core.run().into_result();
+        run.map(|run| run.issued.iter().map(|i| i.at).collect::<Vec<_>>())
+    };
+    let load = |vmem, bus, c| I::DmaLoad { rd: x(vmem), rs1: x(bus), rs2: x(3), ch: ch(c) };
+    let wait = |c| I::DmaWait { ch: ch(c) };
+    // 32 beats at 2 cycles each, then a 10-cycle round trip: channel 0 is busy over 2..=75
+    assert_eq!(run(Interlocks::NONE, &[load(1, 2, 0), wait(0)]).unwrap(), [1, 76]);
+    // the channels take turns at the one port: channel 1's beats wait for channel 0's
+    let both = [load(1, 2, 0), load(4, 5, 1), wait(1)];
+    assert_eq!(run(Interlocks::NONE, &both).unwrap(), [1, 2, 140]);
+    // what comes over the bus claims no bank: a transfer reading bank 1 runs alongside a vload of
+    // it
+    let vload = |r| I::Vload { vd: m(0), imm: imm(0), rs1: x(r) };
+    assert_eq!(run(Interlocks::NONE, &[vload(8), load(1, 7, 0)]).unwrap(), [1, 2]);
+    // so a copy within one bank is legal; reading what it writes waits for its last write, at
+    // 75, and a vload reads a cycle after it issues
+    let store = I::DmaStore { rd: x(2), rs1: x(1), rs2: x(3), ch: ch(0) };
+    let err = run(Interlocks::NONE, &[store, vload(6)]).unwrap_err();
+    assert!(matches!(err, ScheduleError::Hazards { id: 1, .. }), "{err}");
+    assert_eq!(run(Interlocks::ALL, &[store, vload(6)]).unwrap(), [1, 75]);
+}
+
+#[test]
 fn functional_state_drives_the_timing_core() {
     // a VMEM round trip: the timing core reads x1 and x3 from the state to place the accesses
     let program = [
@@ -244,8 +343,8 @@ fn functional_state_drives_the_timing_core() {
         I::Lw { rd: x(4), imm: imm(0), rs1: x(3) },
     ];
     let cfg = CoreConfig { interlocks: Interlocks::ALL, ..CoreConfig::default(32) };
-    let mut core = Core::new(cfg, State::new());
-    core.run(&program).into_result().unwrap();
+    let mut core = Core::new(cfg, loaded(&program));
+    core.run().into_result().unwrap();
     assert_eq!(core.state().read_xrf(4), 0x3f80_3f80);
 
     // a counted loop: real branch outcomes steer fetch
@@ -256,12 +355,27 @@ fn functional_state_drives_the_timing_core() {
         I::Addi { rd: x(0), rs1: x(0), imm: imm(0) },                 // delay slot
         I::Ecall {},
     ];
-    let mut core = Core::new(CoreConfig::default(32), State::new());
-    let run = core.run(&program).into_result().unwrap();
+    let mut core = Core::new(CoreConfig::default(32), loaded(&program));
+    let run = core.run().into_result().unwrap();
     let pcs: Vec<u32> = run.issued.iter().map(|i| i.pc).collect();
     assert_eq!(pcs, [0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 4]);
     assert_eq!(core.state().read_xrf(1), 0);
     assert_eq!(core.state().halted(), Some(HaltCause::Ecall));
+}
+
+#[test]
+fn illegal_instructions_halt() {
+    // past the end of a program, IMEM reads zero, which isn't an instruction
+    let program = [I::Addi { rd: x(1), rs1: x(0), imm: imm(5) }];
+    let mut core = Core::new(CoreConfig::default(32), loaded(&program));
+    let run = core.run();
+    assert_eq!((run.issued.len(), run.stop), (1, Stop::Halt(HaltCause::Illegal)));
+    let state = core.state();
+    assert_eq!((state.read_xrf(1), state.read_pc()), (5, 1));
+    assert_eq!((state.read_csr(CSR_STATUS), state.read_csr(CSR_ILLEGAL_PC)), (0b11, 1));
+    // a program has to fit in IMEM
+    let fault = State::new().write_imem(0x1_fffc, &[0; 8]).unwrap_err();
+    assert_eq!(fault.to_string(), "imem [0x1fffc..0x20004) runs past the end of IMEM");
 }
 
 #[test]
@@ -286,8 +400,8 @@ fn the_core_reports_faults() {
         I::Addi { rd: x(3), rs1: x(0), imm: imm(64) },
         I::DmaLoad { rd: x(0), rs1: x(0), rs2: x(3), ch: ch(0) },
     ];
-    let mut core = Core::new(CoreConfig::default(32), State::new());
-    let err = core.run(&program).into_result().unwrap_err();
+    let mut core = Core::new(CoreConfig::default(32), loaded(&program));
+    let err = core.run().into_result().unwrap_err();
     assert!(matches!(err, ScheduleError::Fault { id: 1, fault: Fault::Dram { .. }, .. }), "{err}");
     assert_eq!(
         err.to_string(),
