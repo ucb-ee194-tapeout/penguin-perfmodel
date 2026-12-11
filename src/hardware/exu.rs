@@ -159,17 +159,23 @@ pub struct Access {
     pub loc: Loc,
     pub write: bool,
     pub win: Window,
+    pub bus_addr: Option<u64>,
     // hardware the stream holds, e.g. a unit's MRF port or a lane box
     pub via: Vec<Resource>,
 }
 
 impl Access {
     pub fn read(loc: impl Into<Loc>, win: Window) -> Self {
-        Self { loc: loc.into(), write: false, win, via: Vec::new() }
+        Self { loc: loc.into(), write: false, win, bus_addr: None, via: Vec::new() }
     }
 
     pub fn write(loc: impl Into<Loc>, win: Window) -> Self {
-        Self { loc: loc.into(), write: true, win, via: Vec::new() }
+        Self { loc: loc.into(), write: true, win, bus_addr: None, via: Vec::new() }
+    }
+
+    pub fn via_bus(mut self, addr: u64) -> Self {
+        self.bus_addr = Some(addr);
+        self.via(Resource::Bus)
     }
 
     pub fn via(mut self, res: Resource) -> Self {
