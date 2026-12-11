@@ -5,7 +5,6 @@
 pub mod arch_state;
 pub mod isa_definition;
 pub mod numerics;
-pub mod operands;
 
 pub use atlas_isa::*;
 pub use atlas_isa::{encoding, footprint, instructions, operands};

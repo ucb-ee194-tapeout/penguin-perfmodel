@@ -5,8 +5,7 @@ edition = "2024"
 
 [workspace]
 # atlas-isa is the ISA alone, without libtorch; this package is the model built on it
-members = ["atlas-isa"]
-members = ["rtl-math"]
+members = ["atlas-isa", "rtl-math"]
 # plain `cargo test` and `cargo clippy` cover rtl-math too
 default-members = [".", "rtl-math"]
 
