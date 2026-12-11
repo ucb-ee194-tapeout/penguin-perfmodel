@@ -1,8 +1,8 @@
 // Atlas ISA table
 //
 
-use crate::isa::encoding::define_isa;
-use crate::isa::operands::{
+use crate::encoding::define_isa;
+use crate::operands::{
     Acc, BImm, Channel, EReg, Imm12, Imm16, Imm20, JImm, MReg, MRegPair, UImm5, WBuf, XReg,
 };
 

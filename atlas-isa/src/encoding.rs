@@ -5,7 +5,7 @@
 
 use core::fmt;
 
-use crate::isa::operands::{OperandError, OperandKind};
+use crate::operands::{OperandError, OperandKind};
 
 const fn low_mask(bits: u32) -> u32 {
     if bits >= 32 {
@@ -107,7 +107,7 @@ pub mod format {
         pub const funct3: Slot = field!(12, 3);
         pub const rs1: Slot = field!(15, 5);
         pub const imm: Slot = field!(20, 12);
-        // Shift-immediate split of imm: imm[11:5] selects SRLI/SRAI, imm[4:0] is the shamt.
+        // Shift-immediate split of imm: imm[11:5] selects SRLI/SRAI, imm[4:0] is the shamt
         pub const imm_hi: Slot = field!(25, 7);
         pub const shamt: Slot = field!(20, 5);
     }
@@ -118,7 +118,7 @@ pub mod format {
         pub const funct3: Slot = field!(12, 3);
         pub const rs1: Slot = field!(15, 5);
         pub const rs2: Slot = field!(20, 5);
-        // imm[11:5] at 31:25, imm[4:0] at 11:7.
+        // imm[11:5] at 31:25, imm[4:0] at 11:7
         pub const imm: Slot = Slot {
             pieces: &[(0, 5, 7), (5, 7, 25)],
         };
@@ -130,7 +130,7 @@ pub mod format {
         pub const funct3: Slot = field!(12, 3);
         pub const rs1: Slot = field!(15, 5);
         pub const rs2: Slot = field!(20, 5);
-        // imm[12|10:5] at 31:25, imm[4:1|11] at 11:7; imm[0] is not encoded.
+        // imm[12|10:5] at 31:25, imm[4:1|11] at 11:7; imm[0] is not encoded
         pub const imm: Slot = Slot {
             pieces: &[(1, 4, 8), (5, 6, 25), (11, 1, 7), (12, 1, 31)],
         };
@@ -147,7 +147,7 @@ pub mod format {
         use super::Slot;
         pub const opcode: Slot = field!(0, 7);
         pub const rd: Slot = field!(7, 5);
-        // imm[20|10:1|11|19:12] at 31:12; imm[0] is not encoded.
+        // imm[20|10:1|11|19:12] at 31:12; imm[0] is not encoded
         pub const imm: Slot = Slot {
             pieces: &[(1, 10, 21), (11, 1, 20), (12, 8, 12), (20, 1, 31)],
         };
@@ -166,7 +166,7 @@ pub mod format {
         use super::Slot;
         pub const opcode: Slot = field!(0, 7);
         pub const vd: Slot = field!(7, 6);
-        // also carries es1 for instructions that take an exponent register.
+        // also carries es1 for instructions that take an exponent register
         pub const vs1: Slot = field!(13, 6);
         pub const vs2: Slot = field!(19, 6);
         pub const funct7: Slot = field!(25, 7);
@@ -177,7 +177,7 @@ pub mod format {
         pub const opcode: Slot = field!(0, 7);
         pub const vd: Slot = field!(7, 6);
         // 3 bits (15:13) per the spec;
-        // every vli.* funct3 is below 4.
+        // every vli.* funct3 is below 4
         pub const funct3: Slot = field!(13, 3);
         pub const imm: Slot = field!(16, 16);
     }
@@ -187,7 +187,7 @@ pub mod format {
         pub const opcode: Slot = field!(0, 7);
         pub const rd: Slot = field!(7, 5);
         pub const funct3: Slot = field!(12, 3);
-        // A register for csrrw/s/c, 5-bit uimm for csrrwi/si/ci.
+        // a register for csrrw/s/c, 5-bit uimm for csrrwi/si/ci
         pub const rs1: Slot = field!(15, 5);
         // CSR number
         pub const imm: Slot = field!(20, 12);
@@ -223,7 +223,7 @@ pub enum Exu {
     Lsu,
 }
 
-// how an instruction uses a register operand.
+// how an instruction uses a register operand
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Access {
     Read,
@@ -241,7 +241,7 @@ impl Access {
     }
 }
 
-// One operand of an instruction, in assembly order.
+// one operand of an instruction in assembly order
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OperandSpec {
     pub name: &'static str,
@@ -250,7 +250,7 @@ pub struct OperandSpec {
     pub access: Option<Access>,
 }
 
-// Static description of one instruction.
+// static description of one instruction
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InsnSpec {
     pub mnemonic: &'static str,
@@ -261,6 +261,26 @@ pub struct InsnSpec {
     pub match_bits: u32,
     pub mask: u32,
     pub operands: &'static [OperandSpec],
+}
+
+// Writes an instruction as the assembler reads it: the mnemonic, then its operands, in
+// `spec.operands` order, separated by commas. A load or store's offset and base register are
+// written together as `imm(rs1)`
+pub fn write_asm(f: &mut fmt::Formatter<'_>, spec: &InsnSpec, operands: &[&dyn fmt::Display]) -> fmt::Result {
+    f.write_str(spec.mnemonic)?;
+    let name = |i: usize| spec.operands.get(i).map(|operand| operand.name);
+    let mut i = 0;
+    while i < operands.len() {
+        f.write_str(if i == 0 { " " } else { ", " })?;
+        if spec.exu == Exu::Lsu && name(i) == Some("imm") && name(i + 1) == Some("rs1") {
+            write!(f, "{}({})", operands[i], operands[i + 1])?;
+            i += 2;
+        } else {
+            operands[i].fmt(f)?;
+            i += 1;
+        }
+    }
+    Ok(())
 }
 
 impl InsnSpec {
@@ -286,7 +306,7 @@ pub const fn first_overlap(specs: &[InsnSpec]) -> Option<(usize, usize)> {
     None
 }
 
-// "a and b have overlapping encodings", built at compile time (const panics can't format).
+// "a and b have overlapping encodings", built at compile time (const panics can't format)
 #[doc(hidden)]
 pub const fn overlap_message(a: &str, b: &str) -> ([u8; 128], usize) {
     let parts = [
@@ -311,7 +331,7 @@ pub const fn overlap_message(a: &str, b: &str) -> ([u8; 128], usize) {
     (buf, len)
 }
 
-// most operands any instruction takes (dma.load/dma.store).
+// most operands any instruction takes (dma.load/dma.store)
 pub const MAX_OPERANDS: usize = 4;
 
 // an instruction's operand field bits, in assembly order
@@ -340,12 +360,12 @@ impl core::ops::Deref for OperandBits {
     }
 }
 
-// a word that is not a valid instruction.
+// a word that is not a valid instruction
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
-    // no instruction's match/mask accepts the word.
+    // no instruction's match/mask accepts the word
     Illegal(u32),
-    // the word matches mnemonic, but an operand value is forbidden (e.g. register pair m63).
+    // the word matches mnemonic, but an operand value is forbidden (e.g. register pair m63)
     BadOperand { word: u32, mnemonic: &'static str },
 }
 
@@ -406,26 +426,26 @@ impl std::error::Error for UnknownMnemonic {}
 #[doc(hidden)]
 macro_rules! __isa_slot {
     ($fmt:ident, $op:ident) => {
-        $crate::isa::encoding::format::$fmt::$op
+        $crate::encoding::format::$fmt::$op
     };
     ($fmt:ident, $op:ident, $slot:ident) => {
-        $crate::isa::encoding::format::$fmt::$slot
+        $crate::encoding::format::$fmt::$slot
     };
 }
 
 #[doc(hidden)]
 macro_rules! __isa_access {
     () => {
-        None::<$crate::isa::encoding::Access>
+        None::<$crate::encoding::Access>
     };
     (R) => {
-        Some($crate::isa::encoding::Access::Read)
+        Some($crate::encoding::Access::Read)
     };
     (W) => {
-        Some($crate::isa::encoding::Access::Write)
+        Some($crate::encoding::Access::Write)
     };
     (RW) => {
-        Some($crate::isa::encoding::Access::ReadWrite)
+        Some($crate::encoding::Access::ReadWrite)
     };
 }
 
@@ -439,19 +459,7 @@ macro_rules! __isa_functional {
     };
 }
 
-// Defines the ISA from a table. Each row is
-//
-//
-// Variant = "mnemonic" [!functional], Exu, Format { fixed_slot: value, .. } (operand: Type [R|W|RW] [=> slot], ..);
-//
-//
-// operands are listed in assembly order. an operand goes in the slot
-// of the same name unless => slot says otherwise. register operands carry an access role.
-// !functional marks instructions with no functional effect (delay, dma wait, dma config)
-//
-// macro generates Instruction, Mnemonic, and SPECS, plus compile-time checks that each
-// fixed value fits its slot, operands fit their slots, no two fields share bits, every register
-// operand has a role, and no two instructions' encodings overlap.
+
 macro_rules! define_isa {
     ($(
         $V:ident = $mn:literal $(! $nf:ident)?, $exu:ident, $fmt:ident { $($fs:ident : $fv:expr),* $(,)? }
@@ -481,29 +489,29 @@ macro_rules! define_isa {
             use super::*;
             $(
                 pub mod $V {
-                    // rows without operands use neither OperandSpec nor Operand.
+                    // rows without operands use neither OperandSpec nor Operand
                     #![allow(unused_imports)]
                     use super::*;
-                    use $crate::isa::encoding::{format, Exu, Format, InsnSpec, OperandSpec};
-                    use $crate::isa::operands::Operand;
+                    use $crate::encoding::{format, Exu, Format, InsnSpec, OperandSpec};
+                    use $crate::operands::Operand;
 
                     pub const FIXED: u32 = 0 $(| format::$fmt::$fs.mask())*;
                     pub const MATCH: u32 = 0 $(| format::$fmt::$fs.place($fv))*;
                     pub const OPERANDS: u32 = 0
-                        $(| $crate::isa::encoding::__isa_slot!($fmt, $op $(, $slot)?)
+                        $(| $crate::encoding::__isa_slot!($fmt, $op $(, $slot)?)
                             .operand_mask(<$ty as Operand>::BITS))*;
                     pub const MASK: u32 = !OPERANDS;
                     pub const SPEC: InsnSpec = InsnSpec {
                         mnemonic: $mn,
                         format: Format::$fmt,
                         exu: Exu::$exu,
-                        functional: $crate::isa::encoding::__isa_functional!($($nf)?),
+                        functional: $crate::encoding::__isa_functional!($($nf)?),
                         match_bits: MATCH,
                         mask: MASK,
                         operands: &[$(OperandSpec {
                             name: stringify!($op),
                             kind: <$ty as Operand>::KIND,
-                            access: $crate::isa::encoding::__isa_access!($($acc)?),
+                            access: $crate::encoding::__isa_access!($($acc)?),
                         }),*],
                     };
 
@@ -516,17 +524,17 @@ macro_rules! define_isa {
                         );)*
                         $(assert!(
                             <$ty as Operand>::BITS
-                                <= $crate::isa::encoding::__isa_slot!($fmt, $op $(, $slot)?).value_bits(),
+                                <= $crate::encoding::__isa_slot!($fmt, $op $(, $slot)?).value_bits(),
                             concat!("", $mn, ": operand ", stringify!($op), " is wider than its slot")
                         );)*
                         $(assert!(
                             <$ty as Operand>::KIND.is_register()
-                                == $crate::isa::encoding::__isa_access!($($acc)?).is_some(),
+                                == $crate::encoding::__isa_access!($($acc)?).is_some(),
                             concat!("", $mn, ": operand ", stringify!($op),
                                 " needs an access role iff it is a register")
                         );)*
                         assert!(
-                            (0u32 $(+ $crate::isa::encoding::__isa_slot!($fmt, $op $(, $slot)?)
+                            (0u32 $(+ $crate::encoding::__isa_slot!($fmt, $op $(, $slot)?)
                                 .operand_mask(<$ty as Operand>::BITS).count_ones())*)
                                 == OPERANDS.count_ones(),
                             concat!("", $mn, ": two operands share bits")
@@ -534,7 +542,7 @@ macro_rules! define_isa {
                         assert!(FIXED & OPERANDS == 0, concat!("", $mn, ": a fixed field overlaps an operand"));
                         assert!(FIXED & 0x7f == 0x7f, concat!("", $mn, ": the opcode is not fixed"));
                         assert!(
-                            SPEC.operands.len() <= $crate::isa::encoding::MAX_OPERANDS,
+                            SPEC.operands.len() <= $crate::encoding::MAX_OPERANDS,
                             concat!("", $mn, ": too many operands")
                         );
                     };
@@ -544,7 +552,7 @@ macro_rules! define_isa {
                     pub fn decode(word: u32) -> Option<Instruction> {
                         Some(Instruction::$V {
                             $($op: <$ty as Operand>::from_bits(
-                                $crate::isa::encoding::__isa_slot!($fmt, $op $(, $slot)?).extract(word),
+                                $crate::encoding::__isa_slot!($fmt, $op $(, $slot)?).extract(word),
                             )?,)*
                         })
                     }
@@ -552,13 +560,13 @@ macro_rules! define_isa {
             )*
         }
 
-        const TABLE: [$crate::isa::encoding::InsnSpec; Mnemonic::COUNT] = [$(rows::$V::SPEC,)*];
+        const TABLE: [$crate::encoding::InsnSpec; Mnemonic::COUNT] = [$(rows::$V::SPEC,)*];
 
         // every instruction's spec indexed by Mnemonic as usize
-        pub static SPECS: [$crate::isa::encoding::InsnSpec; Mnemonic::COUNT] = TABLE;
+        pub static SPECS: [$crate::encoding::InsnSpec; Mnemonic::COUNT] = TABLE;
 
-        const _: () = if let Some((a, b)) = $crate::isa::encoding::first_overlap(&TABLE) {
-            let (buf, len) = $crate::isa::encoding::overlap_message(TABLE[a].mnemonic, TABLE[b].mnemonic);
+        const _: () = if let Some((a, b)) = $crate::encoding::first_overlap(&TABLE) {
+            let (buf, len) = $crate::encoding::overlap_message(TABLE[a].mnemonic, TABLE[b].mnemonic);
             match ::core::str::from_utf8(buf.split_at(len).0) {
                 Ok(msg) => panic!("{}", msg),
                 Err(_) => panic!("two instructions have overlapping encodings"),
@@ -569,7 +577,7 @@ macro_rules! define_isa {
             pub const ALL: &'static [Mnemonic] = &[$(Mnemonic::$V,)*];
             pub const COUNT: usize = Self::ALL.len();
 
-            pub fn spec(self) -> &'static $crate::isa::encoding::InsnSpec {
+            pub fn spec(self) -> &'static $crate::encoding::InsnSpec {
                 &SPECS[self as usize]
             }
 
@@ -579,12 +587,12 @@ macro_rules! define_isa {
         }
 
         impl ::core::str::FromStr for Mnemonic {
-            type Err = $crate::isa::encoding::UnknownMnemonic;
+            type Err = $crate::encoding::UnknownMnemonic;
 
             fn from_str(s: &str) -> Result<Self, Self::Err> {
                 match s {
                     $($mn => Ok(Mnemonic::$V),)*
-                    _ => Err($crate::isa::encoding::UnknownMnemonic(s.to_owned())),
+                    _ => Err($crate::encoding::UnknownMnemonic(s.to_owned())),
                 }
             }
         }
@@ -602,37 +610,37 @@ macro_rules! define_isa {
                 }
             }
 
-            pub fn spec(&self) -> &'static $crate::isa::encoding::InsnSpec {
+            pub fn spec(&self) -> &'static $crate::encoding::InsnSpec {
                 self.mnemonic().spec()
             }
 
             // the 32-bit instruction word
             pub fn encode(&self) -> u32 {
-                use $crate::isa::operands::Operand;
+                use $crate::operands::Operand;
                 match *self {
                     $(Self::$V { $($op),* } => {
                         rows::$V::MATCH
-                            $(| $crate::isa::encoding::__isa_slot!($fmt, $op $(, $slot)?).place($op.to_bits()))*
+                            $(| $crate::encoding::__isa_slot!($fmt, $op $(, $slot)?).place($op.to_bits()))*
                     })*
                 }
             }
 
             // decodes a 32-bit instruction word
-            pub fn decode(word: u32) -> Result<Self, $crate::isa::encoding::DecodeError> {
+            pub fn decode(word: u32) -> Result<Self, $crate::encoding::DecodeError> {
                 $(
                     if word & rows::$V::MASK == rows::$V::MATCH {
                         return rows::$V::decode(word)
-                            .ok_or($crate::isa::encoding::DecodeError::BadOperand { word, mnemonic: $mn });
+                            .ok_or($crate::encoding::DecodeError::BadOperand { word, mnemonic: $mn });
                     }
                 )*
-                Err($crate::isa::encoding::DecodeError::Illegal(word))
+                Err($crate::encoding::DecodeError::Illegal(word))
             }
 
             // operand field bits in assembly order, parallel to spec().operands
-            pub fn operand_bits(&self) -> $crate::isa::encoding::OperandBits {
-                use $crate::isa::operands::Operand;
+            pub fn operand_bits(&self) -> $crate::encoding::OperandBits {
+                use $crate::operands::Operand;
                 match *self {
-                    $(Self::$V { $($op),* } => $crate::isa::encoding::OperandBits::new(&[$($op.to_bits()),*]),)*
+                    $(Self::$V { $($op),* } => $crate::encoding::OperandBits::new(&[$($op.to_bits()),*]),)*
                 }
             }
 
@@ -640,9 +648,9 @@ macro_rules! define_isa {
             pub fn from_named(
                 mnemonic: Mnemonic,
                 values: &[(&str, i64)],
-            ) -> Result<Self, $crate::isa::encoding::BuildError> {
-                use $crate::isa::encoding::BuildError;
-                use $crate::isa::operands::Operand;
+            ) -> Result<Self, $crate::encoding::BuildError> {
+                use $crate::encoding::BuildError;
+                use $crate::operands::Operand;
                 let spec = mnemonic.spec();
                 if let Some((name, _)) = values.iter().find(|(n, _)| spec.operands.iter().all(|o| o.name != *n)) {
                     return Err(BuildError::Unknown { mnemonic: spec.mnemonic, name: (*name).to_owned() });
@@ -667,13 +675,7 @@ macro_rules! define_isa {
             fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 match self {
                     $(Self::$V { $($op),* } => {
-                        f.write_str($mn)?;
-                        let operands: &[&dyn ::core::fmt::Display] = &[$($op),*];
-                        for (i, operand) in operands.iter().enumerate() {
-                            f.write_str(if i == 0 { " " } else { ", " })?;
-                            operand.fmt(f)?;
-                        }
-                        Ok(())
+                        $crate::encoding::write_asm(f, self.spec(), &[$($op as &dyn ::core::fmt::Display),*])
                     })*
                 }
             }
