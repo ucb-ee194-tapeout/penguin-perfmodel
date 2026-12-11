@@ -74,13 +74,13 @@ impl DmaUnit {
         let bytes = state.xreg(t.size);
         self.beats(bytes)?;
         let vmem = self.vmem_range(state.xreg(t.vmem), bytes)?;
-        let bus = self.bus_range(state, state.xreg(t.bus), bytes)?;
+        let (bus, addr) = self.bus_range(state, state.xreg(t.bus), bytes)?;
         // the off-chip side goes over the SoC bus
         let w = Window::once(1);
         let (from, to) = if t.to_vmem {
-            (Access::read(bus, w).via(Resource::Bus), Access::write(vmem, w))
+            (Access::read(bus, w).via_bus(addr), Access::write(vmem, w))
         } else {
-            (Access::read(vmem, w), Access::write(bus, w).via(Resource::Bus))
+            (Access::read(vmem, w), Access::write(bus, w).via_bus(addr))
         };
         let accesses = vec![
             Access::read(xreg(t.vmem), Window::once(0)),
@@ -117,14 +117,19 @@ impl DmaUnit {
 
     // {dma.base, x[rs]}, a physical address on the SoC bus, and what the bus maps it to. DRAM
     // itself is the environment's, so only alignment is checked
-    fn bus_range(&self, state: &dyn FunctionalModel, x: u32, bytes: u32) -> Result<Loc, PlanError> {
+    fn bus_range(
+        &self,
+        state: &dyn FunctionalModel,
+        x: u32,
+        bytes: u32,
+    ) -> Result<(Loc, u64), PlanError> {
         let address = u64::from(state.dma_base()) << 32 | u64::from(x);
         if !address.is_multiple_of(u64::from(self.cfg.beat_bytes)) {
             let why = "isn't aligned to a beat";
             return Err(PlanError::BadAddress { mem: Memory::Dram, addr: address, why });
         }
         let (mem, start) = state.bus(address, u64::from(bytes));
-        Ok(Loc::Mem { mem, start, len: u64::from(bytes) })
+        Ok((Loc::Mem { mem, start, len: u64::from(bytes) }, address))
     }
 
     // the cycle a transfer of "beats" through VMEM's bus port, issued at "at", completes, after the

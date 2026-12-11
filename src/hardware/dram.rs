@@ -55,14 +55,17 @@ struct RandomDram {
 
 impl DramModel for RandomDram {
     fn transfer(&mut self, at: u64, beats: u32, _: bool) -> u64 {
-        // splitmix64
-        self.draws = self.draws.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let z = (self.draws ^ (self.draws >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        let jitter = (z ^ (z >> 31)) % (u64::from(self.timing.jitter) + 1);
+        let jitter = splitmix64(&mut self.draws) % (u64::from(self.timing.jitter) + 1);
         let t = &self.timing;
         at + u64::from(t.latency + (beats - 1) * t.cycles_per_beat) + jitter
     }
+}
+
+pub fn splitmix64(draws: &mut u64) -> u64 {
+    *draws = draws.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let z = (*draws ^ (*draws >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /* MESS: the Mess bandwidth-latency curves (Esmaili-Dokht et al., MICRO 2024) */
