@@ -332,19 +332,19 @@ fn addresses_the_lsu_rejects() {
     // a base of word 8 is line 1, not a register boundary
     assert_eq!(
         error(vload(1)).to_string(),
-        "#0 vload m0, 0, x1: vmem address 0x20 isn't aligned to a register"
+        "#0 vload m0, 0(x1): vmem address 0x20 isn't aligned to a register"
     );
     // word 0x60000 is byte 0x180000, the end of the six 256 KiB banks
     assert_eq!(
         error(vload(2)).to_string(),
-        "#0 vload m0, 0, x2: vmem address 0x180000 runs past the end of VMEM"
+        "#0 vload m0, 0(x2): vmem address 0x180000 runs past the end of VMEM"
     );
     // scalar addresses are bytes: the last word is fine, the one after isn't
     let lw = |offset| I::Lw { rd: x(4), imm: imm(offset), rs1: x(3) };
     assert!(core_with(Interlocks::NONE, state.clone()).load(&[lw(0)]).run().into_result().is_ok());
     assert_eq!(
         error(lw(4)).to_string(),
-        "#0 lw x4, 4, x3: vmem address 0x180000 is past the end of VMEM"
+        "#0 lw x4, 4(x3): vmem address 0x180000 is past the end of VMEM"
     );
 }
 

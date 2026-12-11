@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Generate tests/data/isa_golden.txt from the Python performance model (npu_model).
+"""Generate atlas-isa/tests/data/isa_golden.txt from the Python performance model (npu_model).
 
 Run from this repository's root with the Python model's virtualenv:
 
-    <npu_model>/.venv/bin/python -B scripts/gen_isa_golden.py <npu_model> > tests/data/isa_golden.txt
+    <npu_model>/.venv/bin/python -B scripts/gen_isa_golden.py <npu_model> > atlas-isa/tests/data/isa_golden.txt
 
 Line formats:
 

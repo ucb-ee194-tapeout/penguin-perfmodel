@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace]
-members = ["rtl-math"]
+# atlas-isa is the ISA alone, without libtorch; this package is the model built on it
+members = ["atlas-isa"]
 # plain `cargo test` and `cargo clippy` cover rtl-math too
 default-members = [".", "rtl-math"]
 
@@ -13,6 +14,7 @@ default-members = [".", "rtl-math"]
 rtl-numerics = []
 
 [dependencies]
+atlas-isa = { path = "atlas-isa" }
 bytemuck = "1.25.2"
 # the RTL's arithmetic on raw bits, used when built with `rtl-numerics`
 rtl-math = { path = "rtl-math" }

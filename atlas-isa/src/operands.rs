@@ -213,7 +213,7 @@ impl MRegPair {
 }
 
 macro_rules! immediate {
-    ($(#[$doc:meta])* $name:ident, repr: $repr:ty, even: $even:literal, signed_display: $signed:literal) => {
+    ($(#[$doc:meta])* $name:ident, repr: $repr:ty, even: $even:literal, display: $display:ident) => {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub struct $name($repr);
@@ -268,11 +268,7 @@ macro_rules! immediate {
 
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                if $signed {
-                    write!(f, "{}", self.sext())
-                } else {
-                    write!(f, "{}", self.zext())
-                }
+                write!(f, "{}", self.$display())
             }
         }
     };
@@ -280,29 +276,29 @@ macro_rules! immediate {
 
 immediate!(
     // 12-bit immediate (I/S/VLS/CSR formats)
-    Imm12, repr: u16, even: false, signed_display: true
+    Imm12, repr: u16, even: false, display: sext
 );
 immediate!(
     // 5-bit unsigned immediate: shift amounts and the CSR uimm
-    UImm5, repr: u8, even: false, signed_display: false
+    UImm5, repr: u8, even: false, display: zext
 );
 immediate!(
     // 16-bit immediate (VI format; vli.* takes raw BF16 bits)
-    Imm16, repr: u16, even: false, signed_display: true
+    Imm16, repr: u16, even: false, display: sext
 );
 immediate!(
     // 20-bit upper immediate (U format)
-    Imm20, repr: u32, even: false, signed_display: true
+    Imm20, repr: u32, even: false, display: sext
 );
 immediate!(
     // Branch immediate (SBImm12): the raw 13-bit B-type value, whose low bit is an
-    // implicit zero
-    BImm, repr: u16, even: true, signed_display: true
+    // implicit zero. Displayed as the assembler takes it, a distance in instruction words
+    BImm, repr: u16, even: true, display: word_offset
 );
 immediate!(
     // Jump immediate (Imm21): the raw 21-bit J-type value, whose low bit is an
-    // implicit zero
-    JImm, repr: u32, even: true, signed_display: true
+    // implicit zero. Displayed as the assembler takes it, a distance in instruction words
+    JImm, repr: u32, even: true, display: word_offset
 );
 
 macro_rules! word_offset_immediate {
@@ -324,7 +320,7 @@ macro_rules! word_offset_immediate {
                 }
             }
 
-            //s igned displacement in instruction words
+            // signed displacement in instruction words
             pub const fn word_offset(self) -> i32 {
                 self.sext() >> 1
             }
