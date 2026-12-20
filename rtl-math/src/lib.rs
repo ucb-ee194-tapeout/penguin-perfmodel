@@ -1,11 +1,8 @@
-// The Atlas RTL's arithmetic, bit for bit: the VPU's lane boxes and FP8 converters, and the MXUs'
-// multiply-accumulates. Values are raw encodings, BF16 as u16 and E4M3 as u8; a scale is a raw
-// 8-bit ERF value, the power of two 2^(scale - 127).
-//
-// A port of the Python model's rtl_math.py (npu_model/configs), which is checked against the
-// RTL simulated with Verilator.
+// rtl arithmetic 
 
 mod mxu;
+#[cfg(feature = "activity")]
+pub mod activity;
 
 pub use mxu::{inner_product_dot, systolic_dot};
 

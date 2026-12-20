@@ -197,6 +197,14 @@ pub struct Core<F> {
     // every issued instruction's stages, for the pipeline trace
     trace: Vec<Traced>,
     transfers: Vec<DmaTransfer>,
+    hook: Option<Box<dyn IssueHook<F>>>,
+}
+
+// observes each issued instruction just before and after the functional model executes it
+pub trait IssueHook<F> {
+    fn reset(&mut self) {}
+    fn before(&mut self, _id: InsnId, _pc: u32, _insn: &Instruction, _plan: &Plan, _at: u64, _state: &F) {}
+    fn after(&mut self, _id: InsnId, _pc: u32, _insn: &Instruction, _plan: &Plan, _at: u64, _state: &F) {}
 }
 
 impl<F: FunctionalModel> Core<F> {
@@ -218,7 +226,12 @@ impl<F: FunctionalModel> Core<F> {
             stop: None,
             trace: Vec::new(),
             transfers: Vec::new(),
+            hook: None,
         }
+    }
+
+    pub fn set_hook(&mut self, hook: Box<dyn IssueHook<F>>) {
+        self.hook = Some(hook);
     }
 
     // the stages of every instruction the last run issued; empty unless `CoreConfig::trace`
@@ -254,6 +267,9 @@ impl<F: FunctionalModel> Core<F> {
         self.dma = DmaUnit::new(self.cfg.dma, self.cfg.vmem, self.cfg.clock_ghz);
         (self.next_issue, self.next_id, self.stop) = (0, 0, None);
         self.trace.clear();
+        if let Some(hook) = self.hook.as_mut() {
+            hook.reset();
+        }
     }
 
     // fetches and issues the next instruction
@@ -307,9 +323,15 @@ impl<F: FunctionalModel> Core<F> {
         if !hazards.is_empty() {
             return Err(ScheduleError::Hazards { id, insn, at, hazards });
         }
+        if let Some(hook) = self.hook.as_mut() {
+            hook.before(id, pc, &insn, &plans[i], at, &self.state);
+        }
         // the functional model runs at issue so later instructions see this one's results
         let target = (self.state.execute(&insn, pc))
             .map_err(|fault| ScheduleError::Fault { id, insn, fault })?;
+        if let Some(hook) = self.hook.as_mut() {
+            hook.after(id, pc, &insn, &plans[i], at, &self.state);
+        }
         assert!(target.is_none() || transfers_control(&insn), "{insn} can't redirect control");
         let plan = self.unit(insn.spec().exu).settle(&insn, plans[i].clone(), at);
         if self.cfg.trace {

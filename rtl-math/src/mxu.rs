@@ -7,7 +7,7 @@ pub fn systolic_dot(a: &[u8], w: &[u8], partial: u16) -> u16 {
 }
 
 // E4M3Mul: the product's sign, biased E5 exponent (0 for zero), and seven fraction bits
-fn product(a: u8, b: u8) -> (u16, i64, u16) {
+pub(crate) fn product(a: u8, b: u8) -> (u16, i64, u16) {
     let sign = u16::from((a ^ b) >> 7);
     let (ae, be) = (i64::from(a >> 3 & 15), i64::from(b >> 3 & 15));
     if ae == 0 || be == 0 {
@@ -130,11 +130,11 @@ pub fn inner_product_dot(a: &[u8], w: &[u8], partial: u16) -> u16 {
 }
 
 // bits needed to write non-negative "x"
-fn bit_length(x: i64) -> i64 {
+pub(crate) fn bit_length(x: i64) -> i64 {
     i64::from(64 - x.leading_zeros())
 }
 
 // "x" >> "n" for non-negative x, as Python's integers shift: everything shifts out past 63
-fn shr(x: i64, n: i64) -> i64 {
+pub(crate) fn shr(x: i64, n: i64) -> i64 {
     if n >= 64 { 0 } else { x >> n }
 }

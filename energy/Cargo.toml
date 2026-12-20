@@ -1,0 +1,18 @@
+[package]
+name = "npu-energy"
+version = "0.1.0"
+edition = "2024"
+description = "An energy model on top of the Atlas performance model: a plug-in, built only on request"
+
+[features]
+# the performance model computing as the RTL does, bit for bit
+rtl-numerics = ["npu-model-rs/rtl-numerics"]
+
+[dependencies]
+npu-model-rs = { path = ".." }
+# the datapaths' node values, for the mxu1 lanes' switching activity
+rtl-math = { path = "../rtl-math", features = ["activity"] }
+serde_json = "1"
+tch = { version = "0.27.0", features = ["download-libtorch"] }
+# only for its DEP_TCH_LIBTORCH_LIB metadata (build.rs); keep in sync with tch's
+torch-sys = "0.27.0"
